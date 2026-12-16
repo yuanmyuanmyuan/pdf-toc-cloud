@@ -19,7 +19,8 @@ GROUP_TOC_PROMPT = f"""按图片顺序提取这些连续目录页，每行格式
 严禁输出原书中的引导点线（如“……”或“....”），只保留标题、竖线和页码。
 你的输出将由程序直接与前后连续页组的结果拼接成完整目录。
 必须保持原始条目顺序，统一使用每级 2 个空格的层级缩进；去掉页眉、页脚和噪声。
-必须识别并保留页面中的“第一章／第1章／第一篇／第1单元／Chapter 1／Part I”等正式章节或分篇条目（若分篇/单元本身无页码，可只输出标题）。
+如遇双栏排版目录页，务必从上到下先完整读完左栏全部条目，再读右栏，严禁左右栏交替混行。
+必须识别并保留页面中的“第一章／第1章／第一篇／第1单元／Chapter 1／Part I”等正式章节或分篇条目（若分篇/单元本身无页码，可只输出标题）；若“第X章”与章标题上下分两行排版、共用同一页码，请合并为一行“第X章 标题 | 页码”。
 不要添加图片序号、物理页码、分组标题、说明或 Markdown；不得补充、解释或改写；看不清处用 ?。
 同一组内跨行或跨图片断开的条目应合并为一行，重复条目只保留一次。
 仅输出目录条目，并包裹在：
@@ -38,6 +39,10 @@ _PART_HEADING_RE = re.compile(
 )
 _CHAPTER_HEADING_RE = re.compile(
     r"^(?:第\s*[0-9零〇一二两三四五六七八九十百千]+\s*章|Chapter\s+(?:[IVXLCDM]+|\d+)\b)",
+    re.I,
+)
+_BARE_CHAPTER_BADGE_RE = re.compile(
+    r"^(?:第\s*[0-9零〇一二两三四五六七八九十百千]+\s*章|Chapter\s+(?:[IVXLCDM]+|\d+))$",
     re.I,
 )
 _SUB4_RE = re.compile(r"^\d+\.\d+\.\d+\.\d+(?:\s|$)")
@@ -104,6 +109,15 @@ def pre_normalize_toc_groups(
             if not title:
                 continue
             if (
+                parsed
+                and _BARE_CHAPTER_BADGE_RE.match(parsed[-1][1])
+                and page is not None
+                and (parsed[-1][2] is None or parsed[-1][2] == page)
+                and not _NEW_ENTRY_PREFIX_RE.match(title)
+            ):
+                prev_indent, prev_title, _ = parsed[-1]
+                parsed[-1] = (prev_indent, f"{prev_title} {title}", page)
+            elif (
                 parsed
                 and parsed[-1][2] is None
                 and page is not None
@@ -614,6 +628,14 @@ def recognize_two_stage(
             json.dumps(patches, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+        # Guard against destructive review patches wiping > 25% of a substantial TOC
+        if len(normalized_lines) >= 20 and len(patched_lines) < int(len(normalized_lines) * 0.75):
+            (work_dir / "toc_review_summary.md").write_text(
+                f"# 目录审查结果\n\n- 状态：PATCH_ROLLED_BACK（补丁删减过大 {len(normalized_lines)}->{len(patched_lines)}，已回退保留一阶段预对齐结果）\n"
+                f"- 内容概括：{summary}\n",
+                encoding="utf-8",
+            )
+            return wrap_final_toc(joined_toc)
         (work_dir / "toc_review_summary.md").write_text(
             f"# 目录审查结果\n\n- 状态：PATCH（应用 {len(patches)} 条增量补丁）\n- 内容概括：{summary}\n",
             encoding="utf-8",

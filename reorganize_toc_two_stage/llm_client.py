@@ -97,7 +97,27 @@ Requirements:
 """
 
 
-def image_to_data_url(path: Path) -> str:
+def image_to_data_url(path: Path, *, jpeg_quality: int = 85) -> str:
+    """Encode image as high-quality JPEG data URL (smaller upload) with PNG fallback."""
+    suffix = path.suffix.lower()
+    if suffix in (".jpg", ".jpeg"):
+        data = base64.b64encode(path.read_bytes()).decode("ascii")
+        return f"data:image/jpeg;base64,{data}"
+    if suffix == ".png":
+        try:
+            try:
+                import pymupdf as fitz
+            except ImportError:
+                import fitz  # type: ignore[no-redef]
+            pix = fitz.Pixmap(str(path))
+            if pix.n > 3:
+                pix = fitz.Pixmap(fitz.csRGB, pix)
+            jpg_bytes = pix.tobytes("jpeg", jpg_quality=jpeg_quality)
+            if jpg_bytes and len(jpg_bytes) < path.stat().st_size:
+                data = base64.b64encode(jpg_bytes).decode("ascii")
+                return f"data:image/jpeg;base64,{data}"
+        except Exception:
+            pass
     data = base64.b64encode(path.read_bytes()).decode("ascii")
     return f"data:image/png;base64,{data}"
 
@@ -118,8 +138,12 @@ def chat_with_images(
         content.append({"type": "image_url", "image_url": {"url": image_to_data_url(p)}})
     payload = {"model": model, "temperature": 0.0, "messages": [{"role": "user", "content": content}]}
     if enable_thinking is not None:
-        payload["enable_thinking"] = enable_thinking
-    resp = requests.post(url, headers=headers, data=json.dumps(payload), timeout=(20, timeout_sec))
+        base_lower = api_base.lower()
+        if "deepseek" in base_lower:
+            payload["thinking"] = {"type": "enabled" if enable_thinking else "disabled"}
+        elif "dashscope" in base_lower:
+            payload["enable_thinking"] = enable_thinking
+    resp = requests.post(url, headers=headers, data=json.dumps(payload), timeout=(60, timeout_sec))
     if resp.status_code >= 400:
         raise RuntimeError(f"LLM request failed: {resp.status_code} {resp.reason}; body={resp.text[:2000]}")
     data = resp.json()

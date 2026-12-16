@@ -93,7 +93,29 @@ def _box_bounds(box: Any) -> tuple[float, float, float, float] | None:
 
 
 def _ocr_page_single_pass(page: fitz.Page, ocr, scale: float) -> tuple[str, int, dict[str, int]]:
-    """Run full-page OCR once and derive both full text and right/bottom edge page numbers from bounding boxes."""
+    """Use embedded text/words when available; otherwise run full-page OCR once and derive edge page numbers."""
+    embedded_text = (page.get_text("text") or "").strip()
+    if len(embedded_text) >= 40:
+        rect = page.rect
+        w_page = max(1.0, float(rect.width))
+        h_page = max(1.0, float(rect.height))
+        right_nos: set[int] = set()
+        bottom_nos: set[int] = set()
+        for w in page.get_text("words") or []:
+            if len(w) < 5:
+                continue
+            token = str(w[4]).strip()
+            if not token:
+                continue
+            x_right_norm = (float(w[2]) - rect.x0) / w_page
+            y_mid_norm = (((float(w[1]) + float(w[3])) * 0.5) - rect.y0) / h_page
+            if x_right_norm >= 0.68 and 0.03 <= y_mid_norm <= 0.97:
+                right_nos.update(page_no_values(token))
+            if y_mid_norm >= 0.70:
+                bottom_nos.update(page_no_values(token))
+        all_nos = right_nos | bottom_nos
+        return embedded_text, len(all_nos), {"right": len(right_nos), "bottom": len(bottom_nos)}
+
     ocr_scale = max(1.5, scale * 1.1)
     pix = page.get_pixmap(matrix=fitz.Matrix(ocr_scale, ocr_scale), alpha=False)
     width = max(1.0, float(pix.width))

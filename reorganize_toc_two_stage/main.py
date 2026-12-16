@@ -102,7 +102,7 @@ def load_api_config_from_2json() -> dict[str, object]:
         if not p.exists():
             continue
         try:
-            raw = json.loads(p.read_text(encoding="utf-8"))
+            raw = json.loads(p.read_text(encoding="utf-8-sig"))
         except Exception:
             continue
         got_any = False
@@ -135,7 +135,7 @@ def load_content_api_config() -> dict[str, str]:
     if not path.exists():
         return {}
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
     except Exception:
         return {}
     key_map = {
@@ -666,11 +666,8 @@ class App(tk.Tk):
                         out_pdf.parent.mkdir(parents=True, exist_ok=True)
                         work_dir = out_pdf.parent / f".work_{_safe_dir_name(out_pdf.stem)}"
                         work_dir.mkdir(parents=True, exist_ok=True)
-                        working_pdf = work_dir / pdf.name
-                        shutil.copy2(pdf, working_pdf)
-                        clear_pdf_toc_in_place(working_pdf)
 
-                        result = self._process_pdf(working_pdf, out_pdf, work_dir, page_count, threshold)
+                        result = self._process_pdf(pdf, out_pdf, work_dir, page_count, threshold)
                         retained_work_dir: str | None = None
                         if self.retain_intermediates_var.get():
                             retained_work_dir = str(work_dir)
@@ -869,7 +866,7 @@ class App(tk.Tk):
                     prompt=prompt,
                     image_paths=image_paths,
                     timeout_sec=self._llm_timeout_sec(),
-                    enable_thinking=False if "dashscope" in api_base.lower() else None,
+                    enable_thinking=False,
                 )
             except Exception as exc:
                 append_llm_trace(
@@ -920,7 +917,7 @@ class App(tk.Tk):
                     prompt=prompt,
                     image_paths=image_paths,
                     timeout_sec=self._llm_timeout_sec(),
-                    enable_thinking=False if "dashscope" in api_base.lower() else None,
+                    enable_thinking=False,
                 )
             except Exception as exc:
                 append_llm_trace(
@@ -1096,6 +1093,11 @@ class App(tk.Tk):
         )
         toc_start_idx = toc_start_physical - 1 if toc_start_physical is not None else 0
         toc_end_idx = body_start_physical - 2
+        if not fallback_reason and all_candidate_physical_pages:
+            last_cand_phys = max(all_candidate_physical_pages)
+            # Keep 1 trailing buffer page after last candidate hit, trimming long non-TOC prefaces before body
+            if last_cand_phys + 2 < body_start_physical and last_cand_phys >= toc_start_idx:
+                toc_end_idx = min(toc_end_idx, last_cand_phys)
 
         if fallback_reason:
             log(f"[目录兜底] {fallback_reason}")
@@ -1501,13 +1503,13 @@ def _run_cli(args: argparse.Namespace) -> int:
         if not cfg_path.exists():
             print(f"[错误] 配置文件不存在: {cfg_path}", file=sys.stderr)
             return 2
-        cfg: dict[str, object] = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg: dict[str, object] = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     else:
         cfg = load_api_config_from_2json()
         # Also pick up content_* keys from llm.json if present
         for cand in (Path(__file__).with_name("llm.json"), Path.cwd() / "llm.json"):
             if cand.exists():
-                raw = json.loads(cand.read_text(encoding="utf-8"))
+                raw = json.loads(cand.read_text(encoding="utf-8-sig"))
                 for k in ("content_api_base", "content_api_key", "content_model"):
                     if isinstance(raw.get(k), str) and raw[k].strip():
                         cfg.setdefault(k, raw[k].strip())
@@ -1549,12 +1551,9 @@ def _run_cli(args: argparse.Namespace) -> int:
             out_pdf.parent.mkdir(parents=True, exist_ok=True)
             work_dir = out_pdf.parent / f".work_{_safe_dir_name(out_pdf.stem)}"
             work_dir.mkdir(parents=True, exist_ok=True)
-            working_pdf = work_dir / pdf.name
-            shutil.copy2(pdf, working_pdf)
-            clear_pdf_toc_in_place(working_pdf)
 
             t0 = time.perf_counter()
-            result = runner._process_pdf(working_pdf, out_pdf, work_dir, page_count, 20)
+            result = runner._process_pdf(pdf, out_pdf, work_dir, page_count, 20)
             elapsed = time.perf_counter() - t0
             if not retain:
                 shutil.rmtree(work_dir, ignore_errors=True)

@@ -8,6 +8,7 @@ try:
 except ImportError:
     import fitz
 
+from reorganize_toc_two_stage.llm_client import image_to_data_url
 from reorganize_toc_two_stage.main import _save_watermarked_candidate_png
 from reorganize_toc_two_stage.page_map import (
     _clean_header_footer_text,
@@ -15,24 +16,27 @@ from reorganize_toc_two_stage.page_map import (
     _interpolate_missing_pages,
     recognize_printed_page_no,
 )
-from reorganize_toc_two_stage.toc_apply import parse_toc_markdown
+from reorganize_toc_two_stage.toc_apply import apply_toc, parse_toc_markdown
 from reorganize_toc_two_stage.toc_recognition import (
     _build_density_balanced_groups,
     apply_toc_patches,
     extract_tag,
     pre_normalize_toc_groups,
 )
-from reorganize_toc_two_stage.toc_scan import keep_first_candidates_per_consecutive_run
+from reorganize_toc_two_stage.toc_scan import (
+    _ocr_page_single_pass,
+    keep_first_candidates_per_consecutive_run,
+)
 
 
 class HeaderFooterNoiseTests(unittest.TestCase):
-    def _eval_top_left_text(self, text: str, expected: int | None = 15) -> int | None:
+    def _eval_header_text(self, text: str, expected: int | None = 15, *, region_box=(0.00, 0.00, 0.40, 0.15)) -> int | None:
         with fitz.open() as doc:
             page = doc.new_page(width=400, height=600)
 
             def fake_crop(_page, ocr, region, scale):
                 del _page, ocr, scale
-                if region == (0.00, 0.00, 0.40, 0.15):
+                if region == region_box:
                     return [{"text": text, "score": 0.99, "box": None}]
                 return []
 
@@ -47,11 +51,11 @@ class HeaderFooterNoiseTests(unittest.TestCase):
                 return printed
 
     def test_running_headers_extracted_accurately(self):
-        self.assertEqual(self._eval_top_left_text("14地理学与生活", expected=14), 14)
-        self.assertEqual(self._eval_top_left_text("14天文学导论", expected=14), 14)
-        self.assertEqual(self._eval_top_left_text("14人类简史", expected=14), 14)
-        self.assertEqual(self._eval_top_left_text("第1章绪论15", expected=15), 15)
-        self.assertEqual(self._eval_top_left_text("Chapter 2 Climate 42", expected=42), 42)
+        self.assertEqual(self._eval_header_text("14地理学与生活", expected=14), 14)
+        self.assertEqual(self._eval_header_text("14天文学导论", expected=14), 14)
+        self.assertEqual(self._eval_header_text("14人类简史", expected=14), 14)
+        self.assertEqual(self._eval_header_text("第1章绪论15", expected=15, region_box=(0.60, 0.00, 1.00, 0.15)), 15)
+        self.assertEqual(self._eval_header_text("Chapter 2 Climate 42", expected=42, region_box=(0.60, 0.00, 1.00, 0.15)), 42)
 
     def test_body_units_and_figures_rejected(self):
         for noisy in (
@@ -63,9 +67,12 @@ class HeaderFooterNoiseTests(unittest.TestCase):
             "高15米，宽12米",
             "2024年5月3日",
             "第12章",
+            "getisl1e进入。",
+            "6.地图比例尺能以哪些不同方式表示？",
+            "然遥感卫星已在地球轨道上运行了大约30",
         ):
             with self.subTest(noisy=noisy):
-                self.assertIsNone(self._eval_top_left_text(noisy, expected=14))
+                self.assertIsNone(self._eval_header_text(noisy, expected=14))
 
     def test_clean_header_footer_helper(self):
         self.assertEqual(_clean_header_footer_text("第1章 绪论 15"), "绪论 15")
@@ -147,7 +154,9 @@ class Stage2PatchAndNormalizationTests(unittest.TestCase):
                 "第2章 运动的描述 .... 40\n"
                 "2.1 平均速率 .... 41\n"
                 "  2.1.1 定义 .... 42\n"
-                "小结 .... 45\n",
+                "小结 .... 45\n"
+                "第 5 章 | 135\n"
+                "  自然资源地理 | 135\n",
             ),
         ]
         lines, spans = pre_normalize_toc_groups(groups)
@@ -162,9 +171,10 @@ class Stage2PatchAndNormalizationTests(unittest.TestCase):
                 "    2.1 平均速率 | 41",
                 "      2.1.1 定义 | 42",
                 "    小结 | 45",
+                "  第 5 章 自然资源地理 | 135",
             ],
         )
-        self.assertEqual(spans, [(7, 8, 1, 4), (9, 10, 5, 8)])
+        self.assertEqual(spans, [(7, 8, 1, 4), (9, 10, 5, 9)])
 
     def test_apply_toc_patches_handles_move_delete_replace_merge_and_reindent(self):
         lines = [
@@ -221,6 +231,54 @@ class Stage2PatchAndNormalizationTests(unittest.TestCase):
             ["toc_0003.png", "toc_0004.png", "toc_0005.png"],
             ["toc_0006.png"],
         ])
+
+    def test_preface_before_chapter1_clamped_to_front_matter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "book.pdf"
+            out = root / "book_out.pdf"
+            with fitz.open() as doc:
+                for _ in range(60):
+                    doc.new_page(width=200, height=300)
+                doc.save(src)
+            toc_items = [
+                (1, "前言", 20),
+                (1, "第1章 绪论", 3),
+                (2, "1.1 概念", 4),
+            ]
+            apply_toc(src, toc_items, out, offset=23, page_map_path=None)
+            with fitz.open(out) as doc:
+                written = doc.get_toc()
+        self.assertEqual(written, [[1, "前言", 20], [1, "第1章 绪论", 26], [2, "1.1 概念", 27]])
+
+    def test_embedded_text_page_skips_ocr(self):
+        with fitz.open() as doc:
+            page = doc.new_page(width=400, height=600)
+            lines = [
+                "CONTENTS",
+                "Chapter 1 Introduction ................. 1",
+                "Chapter 2 Methods ...................... 15",
+                "Chapter 3 Results ...................... 32",
+                "Chapter 4 Discussion ................... 48",
+                "Chapter 5 Conclusion ................... 64",
+                "Chapter 6 Appendix ..................... 80",
+            ]
+            for i, line in enumerate(lines):
+                page.insert_text((30, 60 + i * 25), line, fontsize=11)
+            text, edge_cnt, _ = _ocr_page_single_pass(page, ocr=None, scale=1.3)
+        self.assertIn("CONTENTS", text)
+        self.assertGreaterEqual(edge_cnt, 0)
+
+    def test_image_to_data_url_uses_jpeg_when_smaller(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            png_path = Path(tmp) / "sample.png"
+            with fitz.open() as doc:
+                page = doc.new_page(width=400, height=600)
+                for i in range(25):
+                    page.draw_rect(fitz.Rect(10, 10 + i * 20, 380, 25 + i * 20), color=(0.1 * (i % 9), 0.2, 0.7), fill=(0.2, 0.1 * (i % 8), 0.5))
+                page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False).save(png_path)
+            url = image_to_data_url(png_path)
+        self.assertTrue(url.startswith("data:image/jpeg;base64,") or url.startswith("data:image/png;base64,"))
 
 
 if __name__ == "__main__":

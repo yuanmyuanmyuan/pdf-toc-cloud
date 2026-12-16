@@ -142,6 +142,16 @@ def parse_toc_markdown(toc_md_path: Path) -> list[tuple[int, str, int]]:
     return items
 
 
+_FIRST_BODY_CHAPTER_RE = re.compile(
+    r"^(?:第\s*[1一]\s*[章篇部卷单元]|(?:Chapter|Part|Unit)\s+(?:1|I|One)\b)",
+    re.I,
+)
+_FRONT_MATTER_TITLE_RE = re.compile(
+    r"(?:前言|序言|自序|译者序|中文版序|原书序|致谢|导言|导读|凡例|序|Preface|Foreword|Acknowledgments?|Prologue)",
+    re.I,
+)
+
+
 def apply_toc(
     pdf_path: Path,
     toc_items: list[tuple[int, str, int]],
@@ -150,22 +160,50 @@ def apply_toc(
     page_map_path: Path | None = None,
 ) -> None:
     page_map = load_page_map(page_map_path) if page_map_path and page_map_path.exists() else None
+    body_start_phys = (
+        int(page_map["body_start_physical_page"])
+        if page_map and isinstance(page_map.get("body_start_physical_page"), int)
+        else max(1, int(offset) + 1)
+    )
+
+    def _resolve_body_phys(printed_page: int) -> int:
+        resolved = resolve_printed_page(page_map, int(printed_page)) if page_map else None
+        if resolved is None:
+            resolved = int(printed_page) + int(offset)
+        return resolved
+
+    first_body_idx: int | None = None
+    first_body_phys: int | None = None
+    for idx, (_lvl, title, printed_page) in enumerate(toc_items):
+        if _FIRST_BODY_CHAPTER_RE.search(title.strip()):
+            first_body_idx = idx
+            first_body_phys = _resolve_body_phys(int(printed_page))
+            break
+
     doc = fitz.open(pdf_path)
     try:
         toc_for_pdf: list[list[Any]] = []
         prev_level = 1
         first_item = True
         max_pages = doc.page_count
-        for level, title, printed_page in toc_items:
+        for idx, (level, title, printed_page) in enumerate(toc_items):
             safe_level = max(1, int(level))
             if first_item:
                 safe_level = 1
                 first_item = False
             elif safe_level > prev_level + 1:
                 safe_level = prev_level + 1
-            physical_page = resolve_printed_page(page_map, int(printed_page)) if page_map else None
-            if physical_page is None:
-                physical_page = int(printed_page) + int(offset)
+            physical_page = _resolve_body_phys(int(printed_page))
+            # Prevent front-matter items (e.g. 前言 | 20) from jumping after Chapter 1 via body offset
+            if (
+                first_body_idx is not None
+                and first_body_phys is not None
+                and idx < first_body_idx
+                and _FRONT_MATTER_TITLE_RE.search(title.strip())
+                and physical_page >= first_body_phys
+                and body_start_phys > 1
+            ):
+                physical_page = min(body_start_phys - 1, max(1, int(printed_page)))
             if not (1 <= physical_page <= max_pages):
                 continue
             toc_for_pdf.append([safe_level, title, physical_page])

@@ -46,11 +46,12 @@ _NOISE_PATTERNS = [
 ]
 
 LEADING_HEADER_PAGE_RE = re.compile(
-    r"^\s*(\d{1,4})\s*[·｜|—\-:：\s]*[\u4e00-\u9fffA-Za-z《》（）()\-—·\s]{2,30}\s*$"
+    r"^\s*(\d{1,4})\s*[·｜|—\-:：\s]*[\u4e00-\u9fffA-Za-z《》（）()\-—·\s]{2,18}\s*$"
 )
 TRAILING_HEADER_PAGE_RE = re.compile(
-    r"^\s*[\u4e00-\u9fffA-Za-z《》（）()\-—·\s]{1,30}?[·｜|—\-:：\s]*(\d{1,4})\s*$"
+    r"^\s*[\u4e00-\u9fffA-Za-z《》（）()\-—·\s]{1,16}?[·｜|—\-:：\s]*(\d{1,4})\s*$"
 )
+_PROSE_HINT_RE = re.compile(r"(?:已经|大约|可以|如果|因此|由于|但是|然而|正在|运行了|高达|需要|表明)")
 
 MAX_EXPECTED_PAGE_DELTA = 50
 
@@ -123,6 +124,29 @@ def _ocr_crop_entries(page: fitz.Page, ocr, region: tuple[float, float, float, f
         rect.x0 + rect.width * x1,
         rect.y0 + rect.height * y1,
     )
+    # Zero-OCR fast path for native text-embedded PDFs
+    try:
+        words = page.get_text("words", clip=clip) or []
+    except Exception:
+        words = []
+    if words:
+        grouped: dict[tuple[int, int], list[tuple[float, float, float, float, str]]] = defaultdict(list)
+        for w in words:
+            if len(w) >= 7 and str(w[4]).strip():
+                grouped[(int(w[5]), int(w[6]))].append((float(w[0]), float(w[1]), float(w[2]), float(w[3]), str(w[4]).strip()))
+        entries: list[dict[str, Any]] = []
+        for _key, items in grouped.items():
+            items.sort(key=lambda t: t[0])
+            line_text = " ".join(t[4] for t in items).strip()
+            if line_text and re.search(r"[\d\u4e00-\u9fffA-Za-z]", line_text):
+                entries.append({
+                    "text": line_text,
+                    "score": 1.0,
+                    "box": [min(t[0] for t in items), min(t[1] for t in items), max(t[2] for t in items), max(t[3] for t in items)],
+                })
+        if entries:
+            return entries
+
     pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=clip, alpha=False)
     return _ocr_array_entries(_pixmap_to_array(pix), ocr)
 
@@ -162,21 +186,20 @@ def recognize_printed_page_no(
                     tokens = [int(strict_after.group(1))]
                     header_footer = True
                 else:
-                    lead_m = LEADING_HEADER_PAGE_RE.match(cleaned)
-                    trail_m = TRAILING_HEADER_PAGE_RE.match(cleaned)
+                    lead_m = LEADING_HEADER_PAGE_RE.match(cleaned) if not _PROSE_HINT_RE.search(cleaned) else None
+                    trail_m = TRAILING_HEADER_PAGE_RE.match(cleaned) if not _PROSE_HINT_RE.search(cleaned) else None
                     if lead_m and ("left" in region_name or "center" in region_name):
                         tokens = [int(lead_m.group(1))]
                         header_footer = True
                     elif trail_m and ("right" in region_name or "center" in region_name):
                         tokens = [int(trail_m.group(1))]
                         header_footer = True
-                    elif lead_m:
-                        tokens = [int(lead_m.group(1))]
-                        header_footer = True
-                    elif trail_m:
-                        tokens = [int(trail_m.group(1))]
-                        header_footer = True
-                    elif expected_printed_page is not None and len(raw_text) <= 20:
+                    elif (
+                        expected_printed_page is not None
+                        and len(raw_text) <= 12
+                        and not re.search(r"[。？！?!，,；;：:]", raw_text)
+                        and not re.match(r"^\d+\s*[.、]", raw_text)
+                    ):
                         tokens = [int(m.group(1)) for m in PAGE_NO_TOKEN_RE.finditer(cleaned)]
 
             if not tokens:
@@ -215,6 +238,8 @@ def recognize_printed_page_no(
         return None, 0.0, []
     candidates.sort(key=lambda x: x["score"], reverse=True)
     best = candidates[0]
+    if not best.get("strict") and float(best["score"]) < 6.0:
+        return None, 0.0, candidates[:5]
     return int(best["printed_page"]), float(best["score"]), candidates[:5]
 
 
@@ -590,16 +615,7 @@ def build_page_map(
                     f"中间锚点推断正文首页超出合理范围: physical={anchor_physical_page}, "
                     f"printed={anchor_printed_page}, body_start={body_start_physical_page}"
                 )
-            if continued_volume:
-                bisect_ranges = [(toc_start_physical_page, total_pages)]
-                pin_body_start = False
-            else:
-                # Start slightly earlier than inferred_body_start so we still catch body page 1 if VLM anchor was off by a few pages
-                left_start = max(1, expected_offset - 5)
-                right_margin = min(5, max(1, anchor_printed_page // 10))
-                right_end = min(total_pages, anchor_physical_page + anchor_printed_page - right_margin)
-                bisect_ranges = [(left_start, anchor_physical_page), (anchor_physical_page, right_end)]
-            # Observe the anchor page via OCR as well rather than blindly trusting VLM if OCR finds a clean strict page number
+            # Observe the anchor page via OCR first so bisect_ranges uses the OCR-verified offset
             _observe_page(
                 doc,
                 physical_page=anchor_physical_page,
@@ -625,6 +641,14 @@ def build_page_map(
                     expected_offset = anchor_physical_page - anchor_printed_page
                     if not continued_volume:
                         body_start_physical_page = max(toc_start_physical_page, expected_offset + 1)
+            if continued_volume:
+                bisect_ranges = [(toc_start_physical_page, total_pages)]
+                pin_body_start = False
+            else:
+                left_start = max(1, expected_offset - 5)
+                right_margin = min(5, max(1, anchor_printed_page // 10))
+                right_end = min(total_pages, anchor_physical_page + anchor_printed_page - right_margin)
+                bisect_ranges = [(left_start, anchor_physical_page), (anchor_physical_page, right_end)]
             if logger:
                 logger(
                     f"[页码映射] 使用中间锚点: 物理页 {anchor_physical_page} -> 印刷页 {anchor_printed_page}, "
