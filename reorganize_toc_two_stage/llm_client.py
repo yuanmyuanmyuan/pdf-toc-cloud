@@ -3,11 +3,14 @@ from __future__ import annotations
 import base64
 import json
 import re
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import requests
+
+_TRACE_WRITE_LOCK = threading.Lock()
 
 PAGE_BLOCK_START = "<PAGE_CHECK_START>"
 PAGE_BLOCK_END = "<PAGE_CHECK_END>"
@@ -46,17 +49,17 @@ M+3=<数字或UNKNOWN>
 3) 如果看不清或无法确定，输出 UNKNOWN，不要猜。
 4) 不要输出其它内容。"""
 
-DEFAULT_TOC_START_PROMPT = """你将收到同一 PDF 正文之前的若干张候选页图片。这些页面已被本地规则判定为“可能是目录页”。
-请结合所有候选页整体判断，选出真正的目录首页物理页码。
+DEFAULT_TOC_START_PROMPT = """你将收到同一 PDF 正文之前的若干张候选页图片。每张图片顶部均印有红底白字标识“PHYSICAL_PAGE = <整数>”，标明该页真实的 PDF 物理页码。
+请结合所有候选页整体判断，选出真正的【详细目录】首页物理页码。
 
 判断原则：
-1) 目录首页必须出现首个正式目录结构条目，例如“第一章”、“第1章”、“第一篇”、“第一部”、“第一卷”、“Chapter 1”或“Part I”等。
-2) 只有“目录”、“总目录”、“CONTENTS”或“TABLE OF CONTENTS”标题，却没有上述首个正式结构条目的页面，不得判为目录首页；它可能只是目录扉页或目录前置页。
-3) “第二章”、“第2章”、“Chapter 2”等后续章节只能证明该页可能是目录续页，不能证明它是目录首页。
-4) 请比较全部候选页，选择既满足首个正式结构条目条件、又最可能是完整目录起点的页面。
-5) 不要把版权页、序言、前言、编委会、凡例、章节正文、索引或普通页码页误判为目录首页。
-6) 如果多张候选页都满足条件，选择目录结构最完整且物理页码最小的一页。
-7) 只能从提示词列出的候选物理页码中选择，不得自行编造页码。
+1) 目录首页必须出现首个正式目录结构条目，例如“第一章”、“第1章”、“第一篇”、“第一部”、“第一卷”、“绪论”、“Chapter 1”或“Part I”等。
+2) 只有“目录”、“总目录”、“CONTENTS”或“TABLE OF CONTENTS”大标题、却没有任何正式结构条目的目录扉页，不得判为目录首页。
+3) 【重要：区分简目与详细目录】不少教材前面先有 1～2 页“简目（Brief Contents，仅列篇/章标题，无小节）”，紧接着才是多页“详细目录（Contents，包含 1.1 / 1.1.1 或具体小节条目）”。如果候选页中同时出现简目与详细目录，必须选择【详细目录】的首页物理页码，不得选择简目页！
+4) “第二章”、“第2章”、“Chapter 2”等后续章节只能证明该页是目录续页，不能作为目录首页。
+5) 不要把版权页、序言正文、前言正文、编委会、凡例、章节正文或索引误判为目录首页。
+6) 如果仍有多个候选页均像详细目录起点，选择包含多级小节结构且物理页码最小的一页。
+7) 【严禁填图片顺序号】必须读取所选图片顶部红底标签“PHYSICAL_PAGE = N”中的物理页码整数 N（且 N 必须在下方候选物理页码列表中），绝对不要输出“第几张图片”的序号！
 8) 严格按以下格式输出，不要输出其他内容：
 <TOC_START_PAGE>
 <物理页码整数>
@@ -266,9 +269,10 @@ def append_llm_trace(
         "```",
         "",
     ])
-    prefix = "# 大模型对话记录\n\n" if not trace_path.exists() else ""
-    with trace_path.open("a", encoding="utf-8") as f:
-        f.write(prefix + "\n".join(lines) + "\n")
+    with _TRACE_WRITE_LOCK:
+        prefix = "# 大模型对话记录\n\n" if not trace_path.exists() else ""
+        with trace_path.open("a", encoding="utf-8") as f:
+            f.write(prefix + "\n".join(lines) + "\n")
 
 
 def extract_toc_block(raw: str) -> str:

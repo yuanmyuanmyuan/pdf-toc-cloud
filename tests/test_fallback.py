@@ -88,7 +88,7 @@ class MainRoutingTests(unittest.TestCase):
         )
         with ExitStack() as stack:
             stack.enter_context(patch.object(main, 'build_ocr', return_value=(None, 'mock')))
-            stack.enter_context(patch.object(main, 'detect_doc_profile', return_value={'language': 'ch', 'layout': 'horizontal'}))
+            stack.enter_context(patch.object(main, 'detect_doc_profile', return_value={'language': 'zh', 'script': 'simplified'}))
             stack.enter_context(patch.object(main, 'build_page_map', return_value=(root / 'page_map.json', 4, 3)))
             stack.enter_context(patch.object(main, 'scan_toc_candidate_pages', return_value=candidates))
             client = stack.enter_context(patch.object(main, 'chat_with_images', side_effect=replies))
@@ -122,6 +122,46 @@ class MainRoutingTests(unittest.TestCase):
     def test_transport_error_does_not_trigger_larger_request(self):
         with self.assertRaisesRegex(RuntimeError, 'network unavailable'):
             self.exercise_main([{'physical_page': 2}], RuntimeError('network unavailable'))
+
+    def test_multipage_sparse_fallback_reextracts_via_two_stage(self):
+        import reorganize_toc_two_stage.main as main
+
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        source = root / "source.pdf"
+        output = root / "output.pdf"
+        with main.fitz.open() as doc:
+            for _ in range(12):
+                doc.new_page(width=72, height=72)
+            doc.save(source)
+        app = Mock()
+        app.stop_event.is_set.return_value = False
+        for name in ('api_base_var', 'model_var', 'api_key_var'):
+            getattr(app, name).get.return_value = "offline-test"
+        app._recognize_toc_images.return_value = (
+            "<TOC_CONTENT_START>第1章 绪论 .... 1\n  1.1 背景 .... 2<TOC_CONTENT_END>"
+        )
+        replies = [
+            "<PAGE_CHECK_START>\nM-3=UNKNOWN\nM=2\nM+3=5\n<PAGE_CHECK_END>",
+            (
+                "<TOC_STATUS>FOUND</TOC_STATUS><TOC_PAGES>[2, 3, 4, 5]</TOC_PAGES>"
+                "<TOC_CONTENT>第1章 绪论 .... 1\n第2章 方法 .... 10</TOC_CONTENT>"
+            ),
+        ]
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(main, 'build_ocr', return_value=(None, 'mock')))
+            stack.enter_context(patch.object(main, 'detect_doc_profile', return_value={'language': 'zh', 'script': 'simplified'}))
+            stack.enter_context(patch.object(main, 'build_page_map', return_value=(root / 'page_map.json', 8, 7)))
+            stack.enter_context(patch.object(main, 'scan_toc_candidate_pages', return_value=[]))
+            stack.enter_context(patch.object(main, 'chat_with_images', side_effect=replies))
+            stack.enter_context(patch.object(main, 'apply_toc', side_effect=lambda **kw: shutil.copyfile(kw['pdf_path'], kw['output_pdf'])))
+            main.App._process_pdf(app, source, output, root, 12, 0)
+        app._recognize_toc_images.assert_called_once()
+        passed_imgs = app._recognize_toc_images.call_args.args[0]
+        self.assertEqual([p.name for p in passed_imgs], ["toc_0002.png", "toc_0003.png", "toc_0004.png", "toc_0005.png"])
+        report = json.loads((root / 'toc_fallback.json').read_text(encoding='utf-8'))
+        self.assertEqual(report['状态'], '两阶段补全完成')
 
 
 if __name__ == "__main__":

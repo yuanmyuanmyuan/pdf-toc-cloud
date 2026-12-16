@@ -6,5 +6,6 @@
   "content_api_key": "YOUR_STAGE2_LLM_API_KEY",
   "content_model": "qwen3.7-flash",
   "llm_timeout_sec": 900,
+  "max_workers": 6,
   "retain_intermediates": true
 }

@@ -17,34 +17,59 @@ Logger = Callable[[str], None]
 ShouldStop = Callable[[], bool]
 
 PAGE_NO_TOKEN_RE = re.compile(r"(?<!\d)(\d{1,5})(?!\d)")
-STRICT_PAGE_NO_RE = re.compile(r"^\s*(?:p\.?|page)?\s*[-.:]?\s*(\d{1,5})\s*[-.]?\s*$", re.I)
+STRICT_PAGE_NO_RE = re.compile(r"^\s*(?:p\.?|page)?\s*[-.:—–]?\s*(\d{1,5})\s*[-.—–]?\s*$", re.I)
+
+# Strip chapter/section/figure/table prefixes, decimals, ranges, years, and units
+_NOISE_PATTERNS = [
+    re.compile(r"第\s*[0-9零〇一二两三四五六七八九十百千]+\s*[章节篇部卷讲回条页]"),
+    re.compile(r"\b(?:chapter|part|section|fig\.?|figure|table)\s*\d+(?:\.\d+)*", re.I),
+    re.compile(r"[图表]\s*\d+(?:\s*[.\-]\s*\d+)*"),
+    re.compile(r"\d+\s*\.\s*\d+(?:\s*\.\s*\d+)*"),
+    re.compile(r"\d+\s*[-~～—–/／:：]\s*\d+"),
+    re.compile(r"(?:18|19|20)\d{2}\s*年"),
+    re.compile(
+        r"\d+\s*(?:kg|mg|ug|μg|km/h|m/s²|m/s2|m/s|cm/s|mm|cm|km|nm|μm|m²|m2|m³|m3|cm²|cm3|"
+        r"Hz|kHz|MHz|GHz|Pa|kPa|MPa|GPa|kcal|cal|mol|mL|ml|dB|hp|"
+        r"[°℃℉%‰]|"
+        r"千米|厘米|毫米|微米|纳米|英里|海里|英尺|英寸|英亩|公顷|"
+        r"小时|分钟|世纪|年代|个月|"
+        r"千克|毫克|公斤|毫升|"
+        r"美元|万元|亿元)",
+        re.I,
+    ),
+    # Single-char Chinese units/classifiers only when NOT starting a CJK word/title (preserves "14天文学导论", "14人类简史")
+    re.compile(
+        r"\d+\s*(?:万|亿|米|秒|年|月|日|岁|天|克|吨|斤|升|元|倍|个|条|种|次|人|口|颗|辆|只|号|版)(?![\u4e00-\u9fff])"
+    ),
+    # Short ASCII unit right after number at word boundary (e.g. "20s", "25m", "100g", "30W", "4h")
+    re.compile(r"\d+\s*(?:s|m|g|h|L|N|J|W|V|A|C|K|E)\b"),
+]
+
+LEADING_HEADER_PAGE_RE = re.compile(
+    r"^\s*(\d{1,4})\s*[·｜|—\-:：\s]*[\u4e00-\u9fffA-Za-z《》（）()\-—·\s]{2,30}\s*$"
+)
+TRAILING_HEADER_PAGE_RE = re.compile(
+    r"^\s*[\u4e00-\u9fffA-Za-z《》（）()\-—·\s]{1,30}?[·｜|—\-:：\s]*(\d{1,4})\s*$"
+)
+
 MAX_EXPECTED_PAGE_DELTA = 50
 
-HORIZONTAL_PAGE_NO_CROP_REGIONS = [
-    ("bottom_center", (0.25, 0.82, 0.75, 1.00), 4.0),
-    ("bottom_left", (0.00, 0.80, 0.38, 1.00), 3.2),
-    ("bottom_right", (0.62, 0.80, 1.00, 1.00), 3.2),
-    ("top_center", (0.25, 0.00, 0.75, 0.18), 2.8),
-    ("top_left", (0.00, 0.00, 0.40, 0.20), 2.4),
-    ("top_right", (0.60, 0.00, 1.00, 0.20), 2.4),
-    ("left_edge", (0.00, 0.18, 0.16, 0.82), 1.8),
-    ("right_edge", (0.84, 0.18, 1.00, 0.82), 1.8),
-]
-
-VERTICAL_PAGE_NO_CROP_REGIONS = [
-    ("right_edge", (0.78, 0.08, 1.00, 0.92), 4.2),
-    ("left_edge", (0.00, 0.08, 0.22, 0.92), 4.0),
-    ("top_right", (0.58, 0.00, 1.00, 0.26), 3.0),
-    ("top_left", (0.00, 0.00, 0.42, 0.26), 2.8),
-    ("bottom_right", (0.58, 0.74, 1.00, 1.00), 2.8),
-    ("bottom_left", (0.00, 0.74, 0.42, 1.00), 2.6),
-    ("top_center", (0.25, 0.00, 0.75, 0.18), 1.8),
-    ("bottom_center", (0.25, 0.82, 0.75, 1.00), 1.8),
+# Header and footer strips only (exclude 0.15..0.85 body margins to avoid body numbers)
+PAGE_NO_CROP_REGIONS: list[tuple[str, tuple[float, float, float, float], float]] = [
+    ("bottom_center", (0.22, 0.85, 0.78, 1.00), 4.2),
+    ("bottom_left", (0.00, 0.85, 0.40, 1.00), 3.9),
+    ("bottom_right", (0.60, 0.85, 1.00, 1.00), 3.9),
+    ("top_left", (0.00, 0.00, 0.40, 0.15), 3.6),
+    ("top_right", (0.60, 0.00, 1.00, 0.15), 3.6),
+    ("top_center", (0.22, 0.00, 0.78, 0.15), 3.3),
 ]
 
 
-def _page_no_crop_regions(layout: str) -> list[tuple[str, tuple[float, float, float, float], float]]:
-    return VERTICAL_PAGE_NO_CROP_REGIONS if layout == "vertical" else HORIZONTAL_PAGE_NO_CROP_REGIONS
+def _clean_header_footer_text(text: str) -> str:
+    cleaned = text
+    for pat in _NOISE_PATTERNS:
+        cleaned = pat.sub(" ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def _ocr_array_entries(arr: np.ndarray, ocr) -> list[dict[str, Any]]:
@@ -58,17 +83,11 @@ def _ocr_array_entries(arr: np.ndarray, ocr) -> list[dict[str, Any]]:
     first = result[0]
     entries: list[dict[str, Any]] = []
     if isinstance(first, dict):
-        texts = first.get("rec_texts")
-        scores = first.get("rec_scores")
+        texts = first.get("rec_texts") or []
+        scores = first.get("rec_scores") or []
         boxes = first.get("rec_boxes")
         if boxes is None:
-            boxes = first.get("rec_polys")
-        if texts is None:
-            texts = []
-        if scores is None:
-            scores = []
-        if boxes is None:
-            boxes = []
+            boxes = first.get("rec_polys") or []
         for i, text in enumerate(texts):
             box = boxes[i] if i < len(boxes) else None
             entries.append({
@@ -113,29 +132,56 @@ def recognize_printed_page_no(
     *,
     ocr,
     scale: float,
-    layout: str,
     expected_printed_page: int | None,
     max_printed_page: int,
 ) -> tuple[int | None, float, list[dict[str, Any]]]:
     candidates: list[dict[str, Any]] = []
+    crop_scale = max(3.0, scale * 2.4)
 
-    for region_name, region, region_weight in _page_no_crop_regions(layout):
-        crop_scale = max(3.0, scale * 2.4)
+    for region_name, region, region_weight in PAGE_NO_CROP_REGIONS:
         entries = _ocr_crop_entries(page, ocr=ocr, region=region, scale=crop_scale)
         for entry in entries:
-            text = str(entry["text"]).strip()
-            strict_match = STRICT_PAGE_NO_RE.match(text)
+            raw_text = str(entry["text"]).strip()
+            if not raw_text:
+                continue
+
+            strict_match = STRICT_PAGE_NO_RE.match(raw_text)
+            strict = False
+            header_footer = False
+            tokens: list[int] = []
+
             if strict_match:
                 tokens = [int(strict_match.group(1))]
                 strict = True
             else:
-                raw_tokens = [int(m.group(1)) for m in PAGE_NO_TOKEN_RE.finditer(text)]
-                if expected_printed_page is None:
+                cleaned = _clean_header_footer_text(raw_text)
+                if not cleaned:
                     continue
-                tokens = raw_tokens
-                strict = False
+                strict_after = STRICT_PAGE_NO_RE.match(cleaned)
+                if strict_after and len(raw_text) <= 24:
+                    tokens = [int(strict_after.group(1))]
+                    header_footer = True
+                else:
+                    lead_m = LEADING_HEADER_PAGE_RE.match(cleaned)
+                    trail_m = TRAILING_HEADER_PAGE_RE.match(cleaned)
+                    if lead_m and ("left" in region_name or "center" in region_name):
+                        tokens = [int(lead_m.group(1))]
+                        header_footer = True
+                    elif trail_m and ("right" in region_name or "center" in region_name):
+                        tokens = [int(trail_m.group(1))]
+                        header_footer = True
+                    elif lead_m:
+                        tokens = [int(lead_m.group(1))]
+                        header_footer = True
+                    elif trail_m:
+                        tokens = [int(trail_m.group(1))]
+                        header_footer = True
+                    elif expected_printed_page is not None and len(raw_text) <= 20:
+                        tokens = [int(m.group(1)) for m in PAGE_NO_TOKEN_RE.finditer(cleaned)]
+
             if not tokens:
                 continue
+
             for value in tokens:
                 if not (1 <= value <= max_printed_page):
                     continue
@@ -145,22 +191,23 @@ def recognize_printed_page_no(
                     if delta > MAX_EXPECTED_PAGE_DELTA:
                         continue
                     expected_score = max(0.0, 5.0 - min(delta, MAX_EXPECTED_PAGE_DELTA) / 10.0)
+
                 text_penalty = 0.0
-                stripped = text
-                if len(stripped) > 16:
-                    text_penalty += 1.0
-                if len(tokens) > 1:
-                    text_penalty += 0.8
-                if not strict:
-                    text_penalty += 1.0
+                if strict:
+                    text_penalty = 0.0
+                elif header_footer:
+                    text_penalty = 0.25
+                else:
+                    text_penalty = 2.2 + (0.8 if len(tokens) > 1 else 0.0)
+
                 score = region_weight + expected_score + min(float(entry.get("score", 1.0)), 1.0) - text_penalty
                 candidates.append({
                     "printed_page": value,
                     "score": round(score, 4),
-                    "text": stripped,
+                    "text": raw_text,
                     "region": region_name,
                     "ocr_score": round(float(entry.get("score", 1.0)), 4),
-                    "strict": strict,
+                    "strict": strict or header_footer,
                     "expected": expected_printed_page,
                 })
 
@@ -201,6 +248,68 @@ def _fill_linear_candidates(
     return printed_candidates, segments
 
 
+def _dominant_segment_offset(segments: list[dict[str, int]], fallback_offset: int) -> int:
+    if not segments:
+        return fallback_offset
+    weights: dict[int, int] = defaultdict(int)
+    for seg in segments:
+        span = max(1, int(seg["to_physical"]) - int(seg["from_physical"]))
+        weights[int(seg["offset"])] += span
+    best_offset, _ = max(weights.items(), key=lambda kv: (kv[1], -abs(kv[0] - fallback_offset)))
+    return best_offset
+
+
+def _interpolate_missing_pages(
+    pages: dict[str, int | None],
+    *,
+    right_printed_page: int,
+    total_pages: int,
+    default_offset: int,
+) -> int:
+    known: list[tuple[int, int]] = [
+        (p, int(pages[str(p)]))
+        for p in range(1, right_printed_page + 1)
+        if isinstance(pages.get(str(p)), int)
+    ]
+    if not known:
+        return 0
+
+    filled = 0
+    for p in range(1, right_printed_page + 1):
+        if pages.get(str(p)) is not None:
+            continue
+        # Find nearest left and right confirmed neighbors
+        left_neighbor: tuple[int, int] | None = None
+        right_neighbor: tuple[int, int] | None = None
+        for kp, kphys in known:
+            if kp < p:
+                left_neighbor = (kp, kphys)
+            elif kp > p:
+                right_neighbor = (kp, kphys)
+                break
+
+        if left_neighbor and right_neighbor:
+            lp, lphys = left_neighbor
+            rp, rphys = right_neighbor
+            # Prefer left local offset if it stays strictly below right physical page
+            cand = lphys + (p - lp)
+            if cand >= rphys:
+                cand = rphys - (rp - p)
+        elif left_neighbor:
+            lp, lphys = left_neighbor
+            cand = lphys + (p - lp)
+        elif right_neighbor:
+            rp, rphys = right_neighbor
+            cand = rphys - (rp - p)
+        else:
+            cand = p + default_offset
+
+        if 1 <= cand <= total_pages:
+            pages[str(p)] = cand
+            filled += 1
+    return filled
+
+
 def _observe_page(
     doc: fitz.Document,
     *,
@@ -209,7 +318,6 @@ def _observe_page(
     total_pages: int,
     ocr,
     scale: float,
-    layout: str,
     observations: dict[int, int | None],
     candidates_by_physical: dict[str, list[dict[str, Any]]],
     logger: Logger | None,
@@ -225,7 +333,6 @@ def _observe_page(
         page,
         ocr=ocr,
         scale=scale,
-        layout=layout,
         expected_printed_page=expected_printed_page,
         max_printed_page=max_printed_page,
     )
@@ -241,7 +348,6 @@ def _binary_observe_physical_pages(
     total_pages: int,
     ocr,
     scale: float,
-    layout: str,
     observations: dict[int, int | None],
     candidates_by_physical: dict[str, list[dict[str, Any]]],
     logger: Logger | None,
@@ -251,6 +357,7 @@ def _binary_observe_physical_pages(
     force_unknown_with_expected: bool = False,
     ranges: list[tuple[int, int]] | None = None,
 ) -> None:
+    del max_linear_span
     raw_ranges = ranges or [(1, total_pages)]
     stack: list[tuple[int, int]] = []
     for left, right in raw_ranges:
@@ -266,7 +373,6 @@ def _binary_observe_physical_pages(
                 total_pages=total_pages,
                 ocr=ocr,
                 scale=scale,
-                layout=layout,
                 observations=observations,
                 candidates_by_physical=candidates_by_physical,
                 logger=logger,
@@ -282,7 +388,6 @@ def _binary_observe_physical_pages(
                 total_pages=total_pages,
                 ocr=ocr,
                 scale=scale,
-                layout=layout,
                 observations=observations,
                 candidates_by_physical=candidates_by_physical,
                 logger=logger,
@@ -317,7 +422,6 @@ def _binary_observe_physical_pages(
             total_pages=total_pages,
             ocr=ocr,
             scale=scale,
-            layout=layout,
             observations=observations,
             candidates_by_physical=candidates_by_physical,
             logger=logger,
@@ -360,6 +464,7 @@ def _filter_consistent_observations(
     logger: Logger | None,
     pin_body_start: bool = True,
 ) -> dict[int, int | None]:
+    del total_pages
     filtered: dict[int, int | None] = {}
     for physical, printed in observations.items():
         if printed is None:
@@ -381,7 +486,7 @@ def _filter_consistent_observations(
             filtered[physical] = None
             continue
         filtered[physical] = printed
-    if pin_body_start:
+    if pin_body_start and body_start_physical_page not in filtered:
         filtered[body_start_physical_page] = 1
     return filtered
 
@@ -448,7 +553,6 @@ def build_page_map(
     toc_start_physical_page: int,
     ocr,
     scale: float,
-    layout: str,
     out_dir: Path,
     logger: Logger | None = None,
     should_stop: ShouldStop | None = None,
@@ -456,7 +560,6 @@ def build_page_map(
     anchor_physical_page: int | None = None,
     anchor_printed_page: int | None = None,
 ) -> tuple[Path, int, int]:
-
     out_dir.mkdir(parents=True, exist_ok=True)
     page_map_path = out_dir / "page_map.json"
     report_path = out_dir / "page_map_report.md"
@@ -467,10 +570,8 @@ def build_page_map(
         logger(
             "[OCR] page_map model="
             f"{ocr_info.get('ocr_version', 'unknown')}, "
-            f"det={ocr_info.get('text_detection_model_name', 'unknown')}, "
-            f"rec={ocr_info.get('text_recognition_model_name', 'unknown')}, "
             f"device={ocr_info.get('device', 'unknown')}, "
-            f"lang={ocr_info.get('lang', 'unknown')}, layout={layout}, crop_regions={len(_page_no_crop_regions(layout))}"
+            f"lang={ocr_info.get('lang', 'unknown')}, crop_regions={len(PAGE_NO_CROP_REGIONS)}"
         )
 
     doc = fitz.open(pdf_path)
@@ -493,17 +594,41 @@ def build_page_map(
                 bisect_ranges = [(toc_start_physical_page, total_pages)]
                 pin_body_start = False
             else:
-                offset = expected_offset
-                left_start = max(1, offset)
+                # Start slightly earlier than inferred_body_start so we still catch body page 1 if VLM anchor was off by a few pages
+                left_start = max(1, expected_offset - 5)
                 right_margin = min(5, max(1, anchor_printed_page // 10))
                 right_end = min(total_pages, anchor_physical_page + anchor_printed_page - right_margin)
                 bisect_ranges = [(left_start, anchor_physical_page), (anchor_physical_page, right_end)]
-                observations[body_start_physical_page] = 1
-            observations[anchor_physical_page] = anchor_printed_page
+            # Observe the anchor page via OCR as well rather than blindly trusting VLM if OCR finds a clean strict page number
+            _observe_page(
+                doc,
+                physical_page=anchor_physical_page,
+                expected_printed_page=anchor_printed_page,
+                total_pages=total_pages,
+                ocr=ocr,
+                scale=scale,
+                observations=observations,
+                candidates_by_physical=candidates_by_physical,
+                logger=logger,
+            )
+            if observations.get(anchor_physical_page) is None:
+                observations[anchor_physical_page] = anchor_printed_page
+            else:
+                ocr_anchor_printed = int(observations[anchor_physical_page])
+                if abs(ocr_anchor_printed - anchor_printed_page) <= 10 and ocr_anchor_printed != anchor_printed_page:
+                    if logger:
+                        logger(
+                            f"[页码映射] OCR修正中间锚点: 物理页 {anchor_physical_page} "
+                            f"VLM={anchor_printed_page} -> OCR={ocr_anchor_printed}"
+                        )
+                    anchor_printed_page = ocr_anchor_printed
+                    expected_offset = anchor_physical_page - anchor_printed_page
+                    if not continued_volume:
+                        body_start_physical_page = max(toc_start_physical_page, expected_offset + 1)
             if logger:
                 logger(
-                    f"[页码映射] 使用大模型中间锚点: 物理页 {anchor_physical_page} -> 印刷页 {anchor_printed_page}, "
-                    f"正文首页={body_start_physical_page}, 二分区间={bisect_ranges}"
+                    f"[页码映射] 使用中间锚点: 物理页 {anchor_physical_page} -> 印刷页 {anchor_printed_page}, "
+                    f"初始正文首页={body_start_physical_page}, 二分区间={bisect_ranges}"
                 )
         else:
             bisect_ranges = [(1, total_pages)]
@@ -514,7 +639,6 @@ def build_page_map(
                 total_pages=total_pages,
                 ocr=ocr,
                 scale=scale,
-                layout=layout,
                 observations=observations,
                 candidates_by_physical=candidates_by_physical,
                 logger=logger,
@@ -538,13 +662,14 @@ def build_page_map(
             total_pages=total_pages,
             ocr=ocr,
             scale=scale,
-            layout=layout,
             observations=observations,
             candidates_by_physical=candidates_by_physical,
             logger=logger,
             should_stop=should_stop,
-            expected_for=lambda physical: physical - expected_offset if expected_offset is not None else (
-                physical - body_start_physical_page + 1 if physical >= body_start_physical_page else None
+            expected_for=lambda physical: (
+                max(1, physical - expected_offset) if expected_offset is not None and physical > expected_offset else (
+                    physical - body_start_physical_page + 1 if physical >= body_start_physical_page else None
+                )
             ),
             max_linear_span=max_linear_span,
             force_unknown_with_expected=True,
@@ -553,24 +678,26 @@ def build_page_map(
     finally:
         doc.close()
 
-    default_offset = expected_offset if expected_offset is not None else body_start_physical_page - 1
+    initial_offset = expected_offset if expected_offset is not None else body_start_physical_page - 1
     ocr_observed_page_count = len(candidates_by_physical)
     if logger:
         logger(f"[页码映射] PaddleOCR实际识别物理页数: {ocr_observed_page_count}")
-    max_printed_page = max(total_pages, total_pages - default_offset)
+    max_printed_page = max(total_pages, total_pages - initial_offset)
+
+    # Filter with wider tolerance around initial_offset, without overwriting real OCR observation on body_start
     observations = _filter_consistent_observations(
         observations,
-        body_start_physical_page=body_start_physical_page,
-        default_offset=default_offset,
+        body_start_physical_page=max(1, body_start_physical_page - 5),
+        default_offset=initial_offset,
         max_printed_page=max_printed_page,
         total_pages=total_pages,
         logger=logger,
-        pin_body_start=pin_body_start,
+        pin_body_start=pin_body_start and (expected_offset is None),
     )
     valid_body_points = [
         (physical, printed)
         for physical, printed in observations.items()
-        if physical >= body_start_physical_page and printed is not None and printed >= 1
+        if printed is not None and printed >= 1
     ]
     if not valid_body_points:
         raise RuntimeError("Paddle OCR未能建立正文页码观测点")
@@ -578,17 +705,19 @@ def build_page_map(
     printed_candidates, segments = _fill_linear_candidates(observations, right_printed_page)
     pages: dict[str, int | None] = {}
     duplicates: dict[str, list[int]] = {}
-    missing: list[int] = []
+
+    default_offset = _dominant_segment_offset(segments, initial_offset)
 
     for printed in range(1, right_printed_page + 1):
-        candidates = sorted(set(printed_candidates.get(printed, [])))
-        if not candidates:
+        cands = sorted(set(printed_candidates.get(printed, [])))
+        if not cands:
             pages[str(printed)] = None
-            missing.append(printed)
         else:
-            pages[str(printed)] = candidates[0]
-            if len(candidates) > 1:
-                duplicates[str(printed)] = candidates
+            # If multiple candidates exist, pick the one closest to printed + default_offset
+            cands.sort(key=lambda phys: (abs((phys - printed) - default_offset), phys))
+            pages[str(printed)] = cands[0]
+            if len(cands) > 1:
+                duplicates[str(printed)] = sorted(cands)
 
     front_repair = _repair_front_pages_by_first_stable_triple(
         pages,
@@ -596,10 +725,27 @@ def build_page_map(
         total_pages=total_pages,
         logger=logger,
     )
+    if front_repair.get("enabled") and isinstance(front_repair.get("offset"), int):
+        front_offset = int(front_repair["offset"])
+        body_start_physical_page = max(1, front_offset + 1)
+    else:
+        body_start_physical_page = max(1, default_offset + 1)
+
+    raw_missing_before_interp = [
+        printed for printed in range(1, right_printed_page + 1) if pages.get(str(printed)) is None
+    ]
+    interpolated_count = _interpolate_missing_pages(
+        pages,
+        right_printed_page=right_printed_page,
+        total_pages=total_pages,
+        default_offset=default_offset,
+    )
+    if logger and interpolated_count:
+        logger(f"[页码映射] 邻近二分锚点插值补齐无页码/插图页: {interpolated_count} 页")
     missing = [printed for printed in range(1, right_printed_page + 1) if pages.get(str(printed)) is None]
 
     data = {
-        "version": 4,
+        "version": 5,
         "mode": "llm_mid_anchor_paddle_bisect_ranges"
         if anchor_physical_page is not None and anchor_printed_page is not None
         else "paddle_bisect_all_physical",
@@ -611,10 +757,11 @@ def build_page_map(
         "right_anchor_printed_page": right_printed_page,
         "default_offset": default_offset,
         "max_printed_page": max_printed_page,
-        "layout": layout,
         "max_linear_span": max_linear_span,
         "ocr_observed_page_count": ocr_observed_page_count,
         "front_repair": front_repair,
+        "interpolated_count": interpolated_count,
+        "unobserved_before_interpolation": raw_missing_before_interp,
         "ocr": ocr_info,
         "pages": pages,
         "missing": missing,
@@ -641,7 +788,6 @@ def write_page_map_report(
     segments: list[dict[str, int]],
 ) -> None:
     ocr_info = data.get("ocr") or {}
-    layout_names = {"horizontal": "横排", "vertical": "竖排"}
     mode_names = {
         "llm_mid_anchor_paddle_bisect_ranges": "大模型中间页锚点 + PaddleOCR二分区间",
         "paddle_bisect_all_physical": "PaddleOCR全物理页二分观测",
@@ -653,8 +799,6 @@ def write_page_map_report(
         "top_center": "顶部中央",
         "top_left": "左上",
         "top_right": "右上",
-        "left_edge": "左侧边缘",
-        "right_edge": "右侧边缘",
     }
     front_repair = data.get("front_repair") or {}
     if front_repair.get("enabled"):
@@ -665,28 +809,25 @@ def write_page_map_report(
         )
     else:
         front_repair_text = f"未启用，原因={front_repair.get('reason', '无')}"
-    layout = str(data.get("layout") or "horizontal")
     lines = [
         "# 页码映射报告",
         "",
         f"- 建立方式: {mode_names.get(str(data.get('mode')), data.get('mode'))}",
-        f"- 版式: {layout_names.get(layout, layout)}",
-        f"- 默认偏移量: {data.get('default_offset')}",
+        f"- 主体偏移量: {data.get('default_offset')}",
         f"- 正文起始物理页: {data.get('body_start_physical_page')}",
         f"- 右侧锚点: 物理页={data.get('right_anchor_physical_page')}，印刷页={data.get('right_anchor_printed_page')}",
         f"- OCR版本: {ocr_info.get('ocr_version')}",
-        f"- 文字检测模型: {ocr_info.get('text_detection_model_name')}",
-        f"- 文字识别模型: {ocr_info.get('text_recognition_model_name')}",
         f"- 运行设备: {ocr_info.get('device')}",
         f"- 识别语言: {ocr_info.get('lang')}",
-        f"- 裁剪区域: {', '.join(region_names.get(name, name) for name, _region, _weight in _page_no_crop_regions(layout))}",
+        f"- 裁剪区域: {', '.join(region_names.get(name, name) for name, _region, _weight in PAGE_NO_CROP_REGIONS)}",
         f"- OCR实际观测页数: {data.get('ocr_observed_page_count')}",
         f"- 前段修整: {front_repair_text}",
         f"- 线性区间数: {len(segments)}",
-        f"- 缺失印刷页数: {len(data.get('missing') or [])}",
-        f"- 重复印刷页数: {len(duplicates)}",
+        f"- 邻近锚点插值补齐页数: {data.get('interpolated_count', 0)}",
+        f"- 最终未映射印刷页数: {len(data.get('missing') or [])}",
+        f"- 重复候选印刷页数: {len(duplicates)}",
         "",
-        "## 缺失的印刷页",
+        "## 最终未映射的印刷页",
     ]
     missing = data.get("missing") or []
     lines.extend([f"- {x}" for x in missing] if missing else ["- 无"])

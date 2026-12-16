@@ -47,6 +47,7 @@ from reorganize_toc_two_stage.toc_apply import apply_toc, parse_toc_markdown
 from reorganize_toc_two_stage.toc_recognition import recognize_front_matter_toc, recognize_two_stage
 from reorganize_toc_two_stage.toc_scan import (
     detect_doc_profile,
+    keep_first_candidates_per_consecutive_run,
     scan_toc_candidate_pages,
 )
 
@@ -117,6 +118,10 @@ def load_api_config_from_2json() -> dict[str, object]:
         llm_timeout_sec = raw.get("llm_timeout_sec")
         if isinstance(llm_timeout_sec, int) and llm_timeout_sec > 0:
             cfg.setdefault("llm_timeout_sec", llm_timeout_sec)
+            got_any = True
+        max_workers = raw.get("max_workers")
+        if isinstance(max_workers, int) and max_workers > 0:
+            cfg.setdefault("max_workers", max_workers)
             got_any = True
         if got_any and source is None:
             source = str(p)
@@ -218,6 +223,37 @@ def output_pdf_path(out_root: Path, relative_pdf: str) -> Path:
     return out_root / _safe_dir_name(relative_path.stem) / relative_path.name
 
 
+def _save_watermarked_candidate_png(
+    page: fitz.Page,
+    scale: float,
+    physical_page: int,
+    out_path: Path,
+) -> None:
+    """Render candidate TOC page with a clear top red banner showing PHYSICAL_PAGE = <N>."""
+    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+    banner_h = max(28, min(52, int(round(pix.height * 0.04))))
+    with fitz.open() as canvas_doc:
+        canvas_page = canvas_doc.new_page(
+            width=float(pix.width),
+            height=float(pix.height + banner_h),
+        )
+        banner_rect = fitz.Rect(0, 0, float(pix.width), float(banner_h))
+        canvas_page.draw_rect(banner_rect, color=(0.82, 0.10, 0.10), fill=(0.82, 0.10, 0.10))
+        font_size = max(10.0, min(24.0, banner_h * 0.56))
+        font_size = min(font_size, max(6.0, pix.width / 14.0))
+        canvas_page.insert_textbox(
+            banner_rect,
+            f"PHYSICAL_PAGE = {physical_page}",
+            fontsize=font_size,
+            fontname="helv",
+            color=(1.0, 1.0, 1.0),
+            align=fitz.TEXT_ALIGN_CENTER,
+        )
+        img_rect = fitz.Rect(0, float(banner_h), float(pix.width), float(pix.height + banner_h))
+        canvas_page.insert_image(img_rect, pixmap=pix)
+        canvas_page.get_pixmap(alpha=False).save(out_path)
+
+
 class App(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
@@ -233,6 +269,7 @@ class App(tk.Tk):
         self.api_key_var = tk.StringVar(value=api_cfg.get("api_key", ""))
         self.model_var = tk.StringVar(value=api_cfg.get("model", "qwen3-vl-plus"))
         self.llm_timeout_var = tk.StringVar(value=str(api_cfg.get("llm_timeout_sec", 900)))
+        self._max_workers = int(api_cfg.get("max_workers", 6) or 6)
         self.retain_intermediates_var = tk.BooleanVar(value=bool(api_cfg.get("retain_intermediates", True)))
         self.force_reprocess_var = tk.BooleanVar(value=False)
         content_cfg = load_content_api_config()
@@ -916,7 +953,7 @@ class App(tk.Tk):
 
         ocr_probe, probe_device = build_ocr("ch", TOC_OCR_VERSION, FAST_DEVICE_MODE)
         profile = detect_doc_profile(working_pdf, ocr_probe, FAST_OCR_SCALE, logger=log)
-        self.after(0, self.append_log, f"[OCR] profile device={probe_device}, language={profile.get('language')}, layout={profile.get('layout')}")
+        self.after(0, self.append_log, f"[OCR] profile device={probe_device}, language={profile.get('language')}, script={profile.get('script')}")
 
         scan_lang = "en" if is_english_profile(profile) else "ch"
         ocr_toc, toc_device = build_ocr(scan_lang, TOC_OCR_VERSION, FAST_DEVICE_MODE)
@@ -962,7 +999,6 @@ class App(tk.Tk):
             toc_start_physical_page=1,
             ocr=ocr_scan,
             scale=FAST_OCR_SCALE,
-            layout=profile.get("layout", "horizontal"),
             out_dir=work_dir,
             logger=log,
             should_stop=self.stop_event.is_set,
@@ -985,7 +1021,11 @@ class App(tk.Tk):
             should_stop=self.stop_event.is_set,
         )
         all_candidate_physical_pages = [int(row["physical_page"]) for row in candidate_rows]
-        selected_candidate_rows = candidate_rows
+        selected_candidate_rows = (
+            keep_first_candidates_per_consecutive_run(candidate_rows, keep_count=3)
+            if len(candidate_rows) > 6
+            else candidate_rows
+        )
         candidate_physical_pages = [int(row["physical_page"]) for row in selected_candidate_rows]
         candidate_report_path = work_dir / "toc_start_candidates.json"
         candidate_report_path.write_text(
@@ -1002,16 +1042,19 @@ class App(tk.Tk):
             encoding="utf-8",
         )
         self.after(0, self.append_log, f"[目录候选] 规则命中={all_candidate_physical_pages}")
-        self.after(0, self.append_log, f"[目录候选] 全部送往大模型={candidate_physical_pages}")
+        self.after(0, self.append_log, f"[目录候选] 送往大模型={candidate_physical_pages}")
 
         candidate_images: list[Path] = []
         d = fitz.open(working_pdf)
         try:
             for physical_page in candidate_physical_pages:
                 p = work_dir / f"toc_start_candidate_{physical_page:04d}.png"
-                d.load_page(physical_page - 1).get_pixmap(
-                    matrix=fitz.Matrix(FAST_OCR_SCALE, FAST_OCR_SCALE), alpha=False
-                ).save(p)
+                _save_watermarked_candidate_png(
+                    d.load_page(physical_page - 1),
+                    FAST_OCR_SCALE,
+                    physical_page,
+                    p,
+                )
                 candidate_images.append(p)
         finally:
             d.close()
@@ -1075,17 +1118,50 @@ class App(tk.Tk):
         finally:
             d.close()
         ensure_not_stopped()
+        reextracted_two_stage = False
         if fallback_reason:
             toc_reply, actual_toc_pages = recognize_front_matter_toc(toc_images, work_dir, call_llm)
             toc_start_idx = actual_toc_pages[0] - 1
             toc_end_idx = actual_toc_pages[-1] - 1
+            fallback_lines = [
+                ln for ln in extract_toc_block(toc_reply).splitlines() if ln.strip()
+            ]
+            if len(actual_toc_pages) >= 4 and len(fallback_lines) < len(actual_toc_pages) * 12:
+                page_to_img = {idx + 1: img for idx, img in enumerate(toc_images)}
+                selected_toc_images = [
+                    page_to_img[p] for p in actual_toc_pages if p in page_to_img
+                ]
+                if len(selected_toc_images) == len(actual_toc_pages):
+                    log(
+                        f"[目录兜底] 检测到多页目录({len(actual_toc_pages)}页)单次仅提取 {len(fallback_lines)} 行，"
+                        "自动切换为两阶段分组并发提取完整详目"
+                    )
+                    toc_prompt, prompt_kind = select_toc_prompt(profile)
+                    self.after(0, self.append_log, f"[提示词] kind={prompt_kind}")
+                    toc_reply = self._recognize_toc_images(
+                        selected_toc_images,
+                        toc_prompt,
+                        work_dir,
+                        call_llm,
+                        call_content_llm,
+                    )
+                    reextracted_two_stage = True
             (work_dir / "toc_fallback.json").write_text(
-                json.dumps({"触发原因": fallback_reason, "正文首页": body_start_physical,
-                            "发送物理页码": list(range(1, body_start_physical)),
-                            "状态": "识别完成", "实际目录物理页码": actual_toc_pages},
-                           ensure_ascii=False, indent=2), encoding="utf-8",
+                json.dumps(
+                    {
+                        "触发原因": fallback_reason,
+                        "正文首页": body_start_physical,
+                        "发送物理页码": list(range(1, body_start_physical)),
+                        "状态": "两阶段补全完成" if reextracted_two_stage else "识别完成",
+                        "实际目录物理页码": actual_toc_pages,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
             )
-            log(f"[目录兜底] 实际目录页={actual_toc_pages}，直接使用视觉模型整理结果")
+            if not reextracted_two_stage:
+                log(f"[目录兜底] 实际目录页={actual_toc_pages}，直接使用视觉模型整理结果")
         else:
             actual_toc_pages = list(range(toc_start_idx + 1, toc_end_idx + 2))
             log(f"[目录] pages={toc_start_idx + 1}-{toc_end_idx + 1}, images={len(toc_images)}")
@@ -1141,7 +1217,7 @@ class App(tk.Tk):
                 f"toc_start={toc_start_idx + 1}",
                 f"toc_end={toc_end_idx + 1}",
                 f"toc_start_candidates={candidate_physical_pages}",
-                f"toc_method={'front_matter_fallback' if fallback_reason else 'candidate_two_stage'}",
+                f"toc_method={'front_matter_fallback_two_stage' if (fallback_reason and reextracted_two_stage) else ('front_matter_fallback' if fallback_reason else 'candidate_two_stage')}",
                 f"toc_physical_pages={actual_toc_pages}",
                 f"page_map={page_map_path.name}",
                 f"body_start={body_start_physical}",
@@ -1161,17 +1237,19 @@ class App(tk.Tk):
     ) -> str:
         """逐页并发识别目录，再按物理页顺序合并、整理。"""
         del toc_prompt
+        raw_workers = getattr(self, "_max_workers", 6)
+        workers = max(1, int(raw_workers)) if isinstance(raw_workers, int) else 6
         self.after(
             0,
             self.append_log,
-            f"[两阶段目录识别] 共 {len(toc_images)} 页，拆为最多 6 个连续页码组并发请求",
+            f"[两阶段目录识别] 共 {len(toc_images)} 页，拆为最多 {workers} 个连续页码组并发请求",
         )
         return recognize_two_stage(
             toc_images=toc_images,
             work_dir=work_dir,
             call_llm=call_llm,
             call_content_llm=call_content_llm,
-            max_workers=6,
+            max_workers=workers,
             max_attempts=3,
         )
 
@@ -1389,6 +1467,7 @@ class _HeadlessApp(App):
         self.content_api_key_var = _SimpleVar(str(cfg.get("content_api_key", cfg.get("api_key", ""))))
         self.content_model_var = _SimpleVar(str(cfg.get("content_model", "qwen3.7-flash")))
         self._timeout = int(cfg.get("llm_timeout_sec", 900) or 900)
+        self._max_workers = int(cfg.get("max_workers", 6) or 6)
         self.retain_intermediates_var = _SimpleVar(retain_intermediates)
         self.force_rebuild_toc_var = _SimpleVar(force_rebuild)
 

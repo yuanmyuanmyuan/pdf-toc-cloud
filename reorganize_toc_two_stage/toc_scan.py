@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 try:
     import pymupdf as fitz
@@ -12,7 +12,7 @@ import numpy as np
 
 MU_VARIANTS = ["目", "录", "錄", "彔"]
 TAIL_VARIANTS = ["录", "錄", "彔"]
-PREFIX_PATTERNS = [r"总", r"第", r"章节", r"章節", r"全书", r"全書"]
+PREFIX_PATTERNS = [r"总", r"第", r"章节", r"章節", r"全书", r"全書", r"详细", r"詳細"]
 
 SIMPLIFIED_HINT_CHARS = set("书术体后发复页录节总这边广东龙")
 TRADITIONAL_HINT_CHARS = set("書術體後發複頁錄節總這邊廣東龍")
@@ -25,17 +25,7 @@ CHAPTER_SIGNAL_PATTERNS = [
     re.compile(r"第\s*[0-9零〇一二两三四五六七八九十百千两]+\s*[章篇部卷]"),
     re.compile(r"\b(?:CHAPTER|PART)\s+(?:\d+|[IVXLCDM]+|ONE|TWO|THREE|FOUR|FIVE)\b", re.I),
 ]
-
-TOC_PAGE_NO_REGIONS = {
-    "horizontal": [
-        ("right", (0.68, 0.05, 1.00, 0.95)),
-        ("bottom", (0.00, 0.70, 1.00, 1.00)),
-    ],
-    "vertical": [
-        ("bottom", (0.05, 0.70, 0.95, 1.00)),
-        ("right", (0.70, 0.00, 1.00, 1.00)),
-    ],
-}
+EXPLICIT_TOC_TITLE_RE = re.compile(r"(?:目\s*[录錄彔]|CONTENTS)", re.I)
 
 
 def find_toc_keyword_matches(text: str) -> list[tuple[str, str]]:
@@ -47,10 +37,6 @@ def find_toc_keyword_matches(text: str) -> list[tuple[str, str]]:
         m_en = re.search(r"\bCONTENTS\b", ln, flags=re.I) or re.search(r"TABLE\s+OF\s+CONTENTS", ln, flags=re.I)
         if m_en:
             hits.append((ln, m_en.group(0)))
-            continue
-        chapter_match = next((pattern.search(ln) for pattern in CHAPTER_SIGNAL_PATTERNS if pattern.search(ln)), None)
-        if chapter_match:
-            hits.append((ln, chapter_match.group(0)))
             continue
         for m in MU_VARIANTS:
             for t in TAIL_VARIANTS:
@@ -70,6 +56,10 @@ def find_toc_keyword_matches(text: str) -> list[tuple[str, str]]:
             else:
                 continue
             break
+        else:
+            chapter_match = next((pattern.search(ln) for pattern in CHAPTER_SIGNAL_PATTERNS if pattern.search(ln)), None)
+            if chapter_match:
+                hits.append((ln, chapter_match.group(0)))
     return list(dict.fromkeys(hits))
 
 
@@ -86,62 +76,85 @@ def page_no_values(text: str) -> set[int]:
     return nums
 
 
-def _ocr_pixmap_text(pix: fitz.Pixmap, ocr) -> str:
+def _box_bounds(box: Any) -> tuple[float, float, float, float] | None:
+    if box is None:
+        return None
+    try:
+        arr = np.asarray(box, dtype=float)
+        if arr.ndim == 2 and arr.shape[1] >= 2:
+            xs = arr[:, 0]
+            ys = arr[:, 1]
+            return float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max())
+        if arr.ndim == 1 and arr.size >= 4:
+            return float(arr[0]), float(arr[1]), float(arr[2]), float(arr[3])
+    except Exception:
+        return None
+    return None
+
+
+def _ocr_page_single_pass(page: fitz.Page, ocr, scale: float) -> tuple[str, int, dict[str, int]]:
+    """Run full-page OCR once and derive both full text and right/bottom edge page numbers from bounding boxes."""
+    ocr_scale = max(1.5, scale * 1.1)
+    pix = page.get_pixmap(matrix=fitz.Matrix(ocr_scale, ocr_scale), alpha=False)
+    width = max(1.0, float(pix.width))
+    height = max(1.0, float(pix.height))
     arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
     if pix.n == 1:
         arr = np.repeat(arr, 3, axis=2)
+
     try:
         result = ocr.ocr(arr, cls=False)
     except TypeError:
         result = ocr.ocr(arr)
 
     if not result:
-        return ""
+        return "", 0, {"right": 0, "bottom": 0}
 
     first = result[0]
-    lines: list[str] = []
+    entries: list[tuple[str, Any]] = []
     if isinstance(first, dict):
         texts = first.get("rec_texts") or []
-        lines = [str(t).strip() for t in texts if str(t).strip()]
+        boxes = first.get("rec_boxes")
+        if boxes is None:
+            boxes = first.get("rec_polys") or []
+        for i, t in enumerate(texts):
+            s = str(t).strip()
+            if s:
+                entries.append((s, boxes[i] if i < len(boxes) else None))
     else:
         blocks = first if isinstance(first, list) else result
         for item in blocks:
             if item and len(item) >= 2 and item[1]:
                 s = str(item[1][0]).strip()
                 if s:
-                    lines.append(s)
-    return " ".join(lines)
+                    entries.append((s, item[0]))
+
+    lines: list[str] = []
+    right_nos: set[int] = set()
+    bottom_nos: set[int] = set()
+    for text, box in entries:
+        lines.append(text)
+        bounds = _box_bounds(box)
+        if bounds is None:
+            continue
+        x0, y0, x1, y1 = bounds
+        x_right_norm = x1 / width
+        y_mid_norm = ((y0 + y1) * 0.5) / height
+        if x_right_norm >= 0.68 and 0.03 <= y_mid_norm <= 0.97:
+            right_nos.update(page_no_values(text))
+        if y_mid_norm >= 0.70:
+            bottom_nos.update(page_no_values(text))
+
+    all_nos = right_nos | bottom_nos
+    return "\n".join(lines), len(all_nos), {"right": len(right_nos), "bottom": len(bottom_nos)}
 
 
-def _ocr_page_text(page: fitz.Page, ocr, scale: float, layout: str) -> str:
-    ocr_scale = max(1.5, scale * (0.9 if layout == "vertical" else 0.8))
-    pix = page.get_pixmap(matrix=fitz.Matrix(ocr_scale, ocr_scale), alpha=False)
-    return _ocr_pixmap_text(pix, ocr)
-
-
-def count_toc_edge_page_no_tokens(page: fitz.Page, ocr, scale: float, layout: str) -> tuple[int, dict[str, int]]:
-    rect = page.rect
-    crop_scale = max(1.8, scale)
-    counts: dict[str, int] = {}
-    all_page_nos: set[int] = set()
-    for region_name, region in TOC_PAGE_NO_REGIONS.get(layout, TOC_PAGE_NO_REGIONS["horizontal"]):
-        x0, y0, x1, y1 = region
-        clip = fitz.Rect(
-            rect.x0 + rect.width * x0,
-            rect.y0 + rect.height * y0,
-            rect.x0 + rect.width * x1,
-            rect.y0 + rect.height * y1,
-        )
-        pix = page.get_pixmap(matrix=fitz.Matrix(crop_scale, crop_scale), clip=clip, alpha=False)
-        region_page_nos = page_no_values(_ocr_pixmap_text(pix, ocr))
-        counts[region_name] = len(region_page_nos)
-        all_page_nos.update(region_page_nos)
-    return len(all_page_nos), counts
-
-
-def is_toc_start_signal(page: fitz.Page, ocr, scale: float, layout: str) -> tuple[bool, str, str, int, dict[str, int]]:
-    edge_page_no_count, edge_counts = count_toc_edge_page_no_tokens(page, ocr=ocr, scale=scale, layout=layout)
-    ocr_text = _ocr_page_text(page, ocr=ocr, scale=scale, layout=layout)
+def is_toc_start_signal(
+    page: fitz.Page,
+    ocr,
+    scale: float,
+) -> tuple[bool, str, str, int, dict[str, int]]:
+    ocr_text, edge_page_no_count, edge_counts = _ocr_page_single_pass(page, ocr=ocr, scale=scale)
     matches = find_toc_keyword_matches(ocr_text)
     matched_block = matches[0][1] if matches else ""
     if matched_block and edge_page_no_count >= MIN_TOC_EDGE_PAGE_NOS:
@@ -150,16 +163,11 @@ def is_toc_start_signal(page: fitz.Page, ocr, scale: float, layout: str) -> tupl
     return False, "", matched_block, edge_page_no_count, edge_counts
 
 
-def _page_layout_hint(page: fitz.Page) -> str:
-    rect = page.rect
-    return "vertical" if rect.height > rect.width * 1.2 else "horizontal"
-
-
 def detect_doc_profile(
     pdf_path: Path,
     ocr,
     scale: float,
-    sample_pages: int = 10,
+    sample_pages: int = 5,
     logger: Callable[[str], None] | None = None,
 ) -> dict[str, str]:
     def log(msg: str) -> None:
@@ -169,36 +177,36 @@ def detect_doc_profile(
 
     doc = fitz.open(pdf_path)
     try:
-        n = min(doc.page_count, max(1, sample_pages))
+        total = doc.page_count
+        if total <= sample_pages:
+            indices = list(range(total))
+        else:
+            # Spread samples across front & early body pages for fast, accurate language detection
+            step = max(1, min(total - 1, 30) // sample_pages)
+            indices = [min(total - 1, i * step) for i in range(sample_pages)]
+
         trad_cnt = 0
         simp_cnt = 0
         cjk_cnt = 0
         latin_word_cnt = 0
-        vertical_cnt = 0
-        horizontal_cnt = 0
 
-        for i in range(n):
-            page = doc.load_page(i)
-            lay = _page_layout_hint(page)
-            if lay == "vertical":
-                vertical_cnt += 1
-            else:
-                horizontal_cnt += 1
+        for idx in indices:
+            page = doc.load_page(idx)
+            text = (page.get_text("text") or "").strip()
+            source = "text"
+            if len(text) < 40:
+                text, _, _ = _ocr_page_single_pass(page, ocr=ocr, scale=scale)
+                source = "ocr"
 
-            ocr_text = _ocr_page_text(page, ocr=ocr, scale=scale, layout=lay)
-            trad_ocr = sum(1 for ch in ocr_text if ch in TRADITIONAL_HINT_CHARS)
-            simp_ocr = sum(1 for ch in ocr_text if ch in SIMPLIFIED_HINT_CHARS)
-            cjk_ocr = len(CJK_CHAR_RE.findall(ocr_text))
-            latin_ocr = len(LATIN_WORD_RE.findall(ocr_text))
-            trad_cnt += trad_ocr
-            simp_cnt += simp_ocr
-            cjk_cnt += cjk_ocr
-            latin_word_cnt += latin_ocr
-
-            log(
-                f"[PROFILE][PAGE {i + 1}] layout_hint={lay}, "
-                f"ocr(trad={trad_ocr}, simp={simp_ocr}, cjk={cjk_ocr}, latin_words={latin_ocr})"
-            )
+            trad_p = sum(1 for ch in text if ch in TRADITIONAL_HINT_CHARS)
+            simp_p = sum(1 for ch in text if ch in SIMPLIFIED_HINT_CHARS)
+            cjk_p = len(CJK_CHAR_RE.findall(text))
+            latin_p = len(LATIN_WORD_RE.findall(text))
+            trad_cnt += trad_p
+            simp_cnt += simp_p
+            cjk_cnt += cjk_p
+            latin_word_cnt += latin_p
+            log(f"[PROFILE][PAGE {idx + 1}] src={source}, trad={trad_p}, simp={simp_p}, cjk={cjk_p}, latin_words={latin_p}")
 
         if latin_word_cnt >= 20 and latin_word_cnt >= max(3 * cjk_cnt, cjk_cnt + 20):
             script = "english"
@@ -206,56 +214,10 @@ def detect_doc_profile(
         else:
             script = "traditional" if trad_cnt > simp_cnt else ("simplified" if simp_cnt > trad_cnt else "mixed")
             language = "zh"
-        layout = "vertical" if vertical_cnt > horizontal_cnt else "horizontal"
-        log(
-            f"[PROFILE] script={script}, language={language} "
-            f"(trad={trad_cnt}, simp={simp_cnt}, cjk={cjk_cnt}, latin_words={latin_word_cnt}), "
-            f"layout={layout} (v={vertical_cnt}, h={horizontal_cnt})"
-        )
-        return {"script": script, "language": language, "layout": layout}
+        log(f"[PROFILE] script={script}, language={language} (trad={trad_cnt}, simp={simp_cnt}, cjk={cjk_cnt}, latin_words={latin_word_cnt})")
+        return {"script": script, "language": language}
     finally:
         doc.close()
-
-
-def scan_toc_start_first_keyword(
-    pdf_path: Path,
-    ocr,
-    scale: float,
-    search_end_idx: int,
-    profile: dict[str, str] | None = None,
-    logger: Callable[[str], None] | None = None,
-    should_stop: Callable[[], bool] | None = None,
-) -> int | None:
-    def log(msg: str) -> None:
-        print(msg)
-        if logger:
-            logger(msg)
-
-    use_profile = profile or detect_doc_profile(pdf_path=pdf_path, ocr=ocr, scale=scale, logger=logger)
-    doc = fitz.open(pdf_path)
-    try:
-        end_idx = min(doc.page_count - 1, max(0, search_end_idx))
-        for idx in range(0, end_idx + 1):
-            if should_stop and should_stop():
-                raise RuntimeError("用户已请求停止")
-            page = doc.load_page(idx)
-            hit, reason, _block, edge_page_no_count, edge_counts = is_toc_start_signal(
-                page,
-                ocr=ocr,
-                scale=scale,
-                layout=use_profile["layout"],
-            )
-            log(
-                f"[TOC_SCAN] page={idx + 1}/{end_idx + 1} "
-                f"edge_page_no_count={edge_page_no_count} edge_counts={edge_counts} "
-                f"keyword_and_number_hit={hit}"
-            )
-            if hit:
-                log(f"[TOC_SCAN] hit by keyword-and-page-number rule, reason={reason}, toc_start_page={idx + 1}")
-                return idx
-    finally:
-        doc.close()
-    return None
 
 
 def scan_toc_candidate_pages(
@@ -268,12 +230,12 @@ def scan_toc_candidate_pages(
     should_stop: Callable[[], bool] | None = None,
 ) -> list[dict[str, object]]:
     """检查从第 1 页到 search_end_idx 的所有页，返回全部目录规则命中页。"""
+    del profile
     def log(msg: str) -> None:
         print(msg)
         if logger:
             logger(msg)
 
-    use_profile = profile or detect_doc_profile(pdf_path=pdf_path, ocr=ocr, scale=scale, logger=logger)
     candidates: list[dict[str, object]] = []
     doc = fitz.open(pdf_path)
     try:
@@ -286,7 +248,6 @@ def scan_toc_candidate_pages(
                 page,
                 ocr=ocr,
                 scale=scale,
-                layout=use_profile["layout"],
             )
             log(
                 f"[TOC_CANDIDATE_SCAN] page={idx + 1}/{end_idx + 1} "
@@ -310,9 +271,9 @@ def scan_toc_candidate_pages(
 
 def keep_first_candidates_per_consecutive_run(
     candidates: list[dict[str, object]],
-    keep_count: int = 2,
+    keep_count: int = 3,
 ) -> list[dict[str, object]]:
-    """对连续物理页候选分组，每组只保留最前面的 keep_count 页。"""
+    """对连续物理页候选分组，保留每段前 keep_count 页，并额外保留明确带有‘目录/CONTENTS’标题的候选页。"""
     if keep_count <= 0:
         return []
     ordered = sorted(candidates, key=lambda row: int(row["physical_page"]))
@@ -325,50 +286,8 @@ def keep_first_candidates_per_consecutive_run(
             position_in_run = 1
         else:
             position_in_run += 1
-        if position_in_run <= keep_count:
+        matched = str(row.get("matched_block") or "")
+        if position_in_run <= keep_count or EXPLICIT_TOC_TITLE_RE.search(matched):
             kept.append(row)
         previous_page = physical_page
     return kept
-
-
-def scan_toc_start_keyword_in_range(
-    pdf_path: Path,
-    ocr,
-    scale: float,
-    search_start_idx: int,
-    search_end_idx: int,
-    profile: dict[str, str] | None = None,
-    logger: Callable[[str], None] | None = None,
-    should_stop: Callable[[], bool] | None = None,
-) -> int | None:
-    def log(msg: str) -> None:
-        print(msg)
-        if logger:
-            logger(msg)
-
-    use_profile = profile or detect_doc_profile(pdf_path=pdf_path, ocr=ocr, scale=scale, logger=logger)
-    doc = fitz.open(pdf_path)
-    try:
-        start_idx = max(0, search_start_idx)
-        end_idx = min(doc.page_count - 1, max(start_idx, search_end_idx))
-        for idx in range(start_idx, end_idx + 1):
-            if should_stop and should_stop():
-                raise RuntimeError("用户已请求停止")
-            page = doc.load_page(idx)
-            hit, reason, _block, edge_page_no_count, edge_counts = is_toc_start_signal(
-                page,
-                ocr=ocr,
-                scale=scale,
-                layout=use_profile["layout"],
-            )
-            log(
-                f"[TOC_SCAN] page={idx + 1}/{end_idx + 1} "
-                f"edge_page_no_count={edge_page_no_count} edge_counts={edge_counts} "
-                f"keyword_and_number_hit={hit}"
-            )
-            if hit:
-                log(f"[TOC_SCAN] hit by keyword-and-page-number rule, reason={reason}, toc_start_page={idx + 1}")
-                return idx
-    finally:
-        doc.close()
-    return None
