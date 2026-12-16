@@ -269,7 +269,7 @@ class App(tk.Tk):
         self.api_key_var = tk.StringVar(value=api_cfg.get("api_key", ""))
         self.model_var = tk.StringVar(value=api_cfg.get("model", "qwen3-vl-plus"))
         self.llm_timeout_var = tk.StringVar(value=str(api_cfg.get("llm_timeout_sec", 900)))
-        self._max_workers = int(api_cfg.get("max_workers", 6) or 6)
+        self._max_workers = int(api_cfg.get("max_workers", 10) or 10)
         self.retain_intermediates_var = tk.BooleanVar(value=bool(api_cfg.get("retain_intermediates", True)))
         self.force_reprocess_var = tk.BooleanVar(value=False)
         content_cfg = load_content_api_config()
@@ -869,6 +869,7 @@ class App(tk.Tk):
                     prompt=prompt,
                     image_paths=image_paths,
                     timeout_sec=self._llm_timeout_sec(),
+                    enable_thinking=False if "dashscope" in api_base.lower() else None,
                 )
             except Exception as exc:
                 append_llm_trace(
@@ -919,7 +920,7 @@ class App(tk.Tk):
                     prompt=prompt,
                     image_paths=image_paths,
                     timeout_sec=self._llm_timeout_sec(),
-                    enable_thinking=False,
+                    enable_thinking=False if "dashscope" in api_base.lower() else None,
                 )
             except Exception as exc:
                 append_llm_trace(
@@ -1118,6 +1119,11 @@ class App(tk.Tk):
         finally:
             d.close()
         ensure_not_stopped()
+        page_densities = {
+            int(row["physical_page"]): int(row.get("edge_page_no_count") or 0)
+            for row in candidate_rows
+            if "physical_page" in row
+        }
         reextracted_two_stage = False
         if fallback_reason:
             toc_reply, actual_toc_pages = recognize_front_matter_toc(toc_images, work_dir, call_llm)
@@ -1144,6 +1150,7 @@ class App(tk.Tk):
                         work_dir,
                         call_llm,
                         call_content_llm,
+                        page_densities=page_densities,
                     )
                     reextracted_two_stage = True
             (work_dir / "toc_fallback.json").write_text(
@@ -1173,6 +1180,7 @@ class App(tk.Tk):
                 work_dir,
                 call_llm,
                 call_content_llm,
+                page_densities=page_densities,
             )
         ensure_not_stopped()
         toc_text = extract_toc_block(toc_reply)
@@ -1234,15 +1242,16 @@ class App(tk.Tk):
         work_dir: Path,
         call_llm: Callable[[str, str, list[Path]], str],
         call_content_llm: Callable[[str, str, list[Path]], str],
+        page_densities: dict[int, int] | None = None,
     ) -> str:
-        """逐页并发识别目录，再按物理页顺序合并、整理。"""
+        """按页密度均衡拆组并发识别目录，再按物理页顺序合并、整理。"""
         del toc_prompt
-        raw_workers = getattr(self, "_max_workers", 6)
-        workers = max(1, int(raw_workers)) if isinstance(raw_workers, int) else 6
+        raw_workers = getattr(self, "_max_workers", 10)
+        workers = max(1, int(raw_workers)) if isinstance(raw_workers, int) else 10
         self.after(
             0,
             self.append_log,
-            f"[两阶段目录识别] 共 {len(toc_images)} 页，拆为最多 {workers} 个连续页码组并发请求",
+            f"[两阶段目录识别] 共 {len(toc_images)} 页，按密度拆为最多 {workers} 个连续页码组并发请求",
         )
         return recognize_two_stage(
             toc_images=toc_images,
@@ -1251,6 +1260,7 @@ class App(tk.Tk):
             call_content_llm=call_content_llm,
             max_workers=workers,
             max_attempts=3,
+            page_densities=page_densities,
         )
 
     def _write_reports(
@@ -1467,7 +1477,7 @@ class _HeadlessApp(App):
         self.content_api_key_var = _SimpleVar(str(cfg.get("content_api_key", cfg.get("api_key", ""))))
         self.content_model_var = _SimpleVar(str(cfg.get("content_model", "qwen3.7-flash")))
         self._timeout = int(cfg.get("llm_timeout_sec", 900) or 900)
-        self._max_workers = int(cfg.get("max_workers", 6) or 6)
+        self._max_workers = int(cfg.get("max_workers", 10) or 10)
         self.retain_intermediates_var = _SimpleVar(retain_intermediates)
         self.force_rebuild_toc_var = _SimpleVar(force_rebuild)
 

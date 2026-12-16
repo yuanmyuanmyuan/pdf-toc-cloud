@@ -15,6 +15,13 @@ from reorganize_toc_two_stage.page_map import (
     _interpolate_missing_pages,
     recognize_printed_page_no,
 )
+from reorganize_toc_two_stage.toc_apply import parse_toc_markdown
+from reorganize_toc_two_stage.toc_recognition import (
+    _build_density_balanced_groups,
+    apply_toc_patches,
+    extract_tag,
+    pre_normalize_toc_groups,
+)
 from reorganize_toc_two_stage.toc_scan import keep_first_candidates_per_consecutive_run
 
 
@@ -120,6 +127,100 @@ class CandidatePruningAndWatermarkTests(unittest.TestCase):
             pix = fitz.Pixmap(str(out))
             self.assertEqual(pix.width, 300)
             self.assertGreater(pix.height, 450)
+
+
+class Stage2PatchAndNormalizationTests(unittest.TestCase):
+    def test_pre_normalize_strips_dots_merges_wraps_and_aligns_groups(self):
+        groups = [
+            (
+                7,
+                8,
+                "第1单元 牛顿革命\n"
+                "第1章 物理学 ………………… 1\n"
+                "  1.1 能量 …… 2\n"
+                "    1.1.1 伽利略关于落体运动的想法与\n"
+                "      亚里士多德的想法有何不同？ ………… 34\n",
+            ),
+            (
+                9,
+                10,
+                "第2章 运动的描述 .... 40\n"
+                "2.1 平均速率 .... 41\n"
+                "  2.1.1 定义 .... 42\n"
+                "小结 .... 45\n",
+            ),
+        ]
+        lines, spans = pre_normalize_toc_groups(groups)
+        self.assertEqual(
+            lines,
+            [
+                "第1单元 牛顿革命",
+                "  第1章 物理学 | 1",
+                "    1.1 能量 | 2",
+                "      1.1.1 伽利略关于落体运动的想法与亚里士多德的想法有何不同？ | 34",
+                "  第2章 运动的描述 | 40",
+                "    2.1 平均速率 | 41",
+                "      2.1.1 定义 | 42",
+                "    小结 | 45",
+            ],
+        )
+        self.assertEqual(spans, [(7, 8, 1, 4), (9, 10, 5, 8)])
+
+    def test_apply_toc_patches_handles_move_delete_replace_merge_and_reindent(self):
+        lines = [
+            "噪声书名 | 1",
+            "第12章 环境 | 433",
+            "  12.5 动植物 | 453",
+            "第13章 区域 | 473",
+            "  13.1 性质 | 473",
+            "  12.6 固体废物 | 459",
+            "    城市垃圾 | 459",
+            "  13.2 结",
+            "    构 | 476",
+        ]
+        patches = [
+            {"op": "delete", "lines": [1]},
+            {"op": "move_block", "from": 6, "to": 7, "after_line": 3},
+            {"op": "merge_with_prev", "line": 9},
+            {"op": "replace", "line": 2, "text": "第12章 人类对环境的影响 | 433"},
+        ]
+        patched = apply_toc_patches(lines, patches)
+        self.assertEqual(
+            patched,
+            [
+                "第12章 人类对环境的影响 | 433",
+                "  12.5 动植物 | 453",
+                "  12.6 固体废物 | 459",
+                "    城市垃圾 | 459",
+                "第13章 区域 | 473",
+                "  13.1 性质 | 473",
+                "  13.2 结构 | 476",
+            ],
+        )
+
+    def test_pipe_separator_parses_in_toc_apply_and_unclosed_summary_recovered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            md = Path(tmp) / "toc.md"
+            md.write_text(
+                "第1篇 总论\n  第1章 绪论 | 1\n    1.1 背景 | 2\n",
+                encoding="utf-8",
+            )
+            items = parse_toc_markdown(md)
+        self.assertEqual(items, [(1, "第1篇 总论", 1), (2, "第1章 绪论", 1), (3, "1.1 背景", 2)])
+        raw = "<TOC_STATUS>FIXED</TOC_STATUS>\n<TOC_SUMMARY>物理学教材目录。\n<TOC_CONTENT_START>..."
+        self.assertEqual(extract_tag(raw, "TOC_SUMMARY", allow_unclosed_before_next_tag=True), "物理学教材目录。")
+
+    def test_density_balanced_groups_isolates_heavy_pages(self):
+        imgs = [Path(f"toc_{p:04d}.png") for p in range(1, 7)]
+        densities = {1: 40, 2: 38, 3: 10, 4: 10, 5: 10, 6: 35}
+        groups = _build_density_balanced_groups(imgs, max_workers=4, page_densities=densities)
+        self.assertEqual(len(groups), 4)
+        self.assertEqual([[p.name for p in g] for g in groups], [
+            ["toc_0001.png"],
+            ["toc_0002.png"],
+            ["toc_0003.png", "toc_0004.png", "toc_0005.png"],
+            ["toc_0006.png"],
+        ])
 
 
 if __name__ == "__main__":

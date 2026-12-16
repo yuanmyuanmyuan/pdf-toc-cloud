@@ -38,7 +38,7 @@ PAGE_TOKEN_WRAPPER_RE = re.compile(
     rf")$"
 )
 TOC_LINE_RE = re.compile(
-    rf"^(?P<title>.*?)(?:\.{{2,}}|…|\s+)"
+    rf"^(?P<title>.*?)(?:\s*\|\s*|\.{2,}|…+|\s+)"
     rf"(?P<page>(?:"
     rf"\(\s*{PAGE_TOKEN_CORE_RE}\s*\)"
     rf"|\[\s*{PAGE_TOKEN_CORE_RE}\s*\]"
@@ -117,10 +117,10 @@ def parse_toc_markdown(toc_md_path: Path) -> list[tuple[int, str, int]]:
 
         m = TOC_LINE_RE.search(s)
         if not m:
-            title = s.strip(" .-·…")
+            title = s.strip(" .-·…|")
             page = None
         else:
-            title = m.group("title").strip(" .-·…")
+            title = m.group("title").strip(" .-·…|")
             page = parse_page_token(m.group("page"))
         if not title:
             continue
