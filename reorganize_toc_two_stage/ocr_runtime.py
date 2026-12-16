@@ -1,0 +1,71 @@
+from __future__ import annotations
+
+import os
+from typing import Tuple
+
+import paddle
+from paddleocr import PaddleOCR
+
+os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
+os.environ.setdefault("FLAGS_use_mkldnn", "0")
+os.environ.setdefault("FLAGS_enable_pir_api", "0")
+os.environ.setdefault("FLAGS_enable_pir_in_executor", "0")
+
+FAST_OCR_LANG = "ch"
+FAST_OCR_VERSION = "PP-OCRv4"
+TOC_OCR_VERSION = "PP-OCRv4"
+FAST_OCR_SCALE = 1.3
+FAST_MAX_TOC_PAGES = 25
+FAST_DEVICE_MODE = "auto"
+
+
+def _build_ocr_with_device(lang: str, ocr_version: str, device: str) -> PaddleOCR:
+    try:
+        return PaddleOCR(
+            use_doc_orientation_classify=False,
+            use_doc_unwarping=False,
+            use_textline_orientation=False,
+            lang=lang,
+            ocr_version=ocr_version,
+            device=device,
+            enable_mkldnn=False,
+        )
+    except TypeError:
+        return PaddleOCR(
+            use_angle_cls=True,
+            lang=lang,
+            ocr_version=ocr_version,
+            show_log=False,
+            device=device,
+            enable_mkldnn=False,
+        )
+
+
+def build_ocr(lang: str, ocr_version: str, device_mode: str = "auto") -> Tuple[PaddleOCR, str]:
+    mode = (device_mode or "auto").lower()
+    has_cuda = bool(getattr(paddle.device, "is_compiled_with_cuda", lambda: False)())
+    if mode == "gpu":
+        preferred = ["gpu:0", "gpu"]
+    elif mode == "cpu":
+        preferred = ["cpu"]
+    else:
+        preferred = (["gpu:0", "gpu"] if has_cuda else []) + ["cpu"]
+
+    lang_candidates = [lang]
+    if lang == "chinese_cht":
+        lang_candidates.append("ch")
+
+    last_err: Exception | None = None
+    for candidate_lang in lang_candidates:
+        for dev in preferred:
+            try:
+                return _build_ocr_with_device(candidate_lang, ocr_version, dev), dev
+            except AssertionError as exc:
+                if "ocr_version must in" in str(exc) and ocr_version == "PP-OCRv5":
+                    return _build_ocr_with_device(candidate_lang, "PP-OCRv4", dev), dev
+                last_err = exc
+            except Exception as exc:  # noqa: BLE001
+                last_err = exc
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError("No valid device candidate for OCR initialization.")

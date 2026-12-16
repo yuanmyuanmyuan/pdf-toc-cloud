@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+venv/
+.venv/
+venv_*/
+
+# Local API secrets & GUI configs (NEVER commit)
+llm.json
+reorganize_toc_two_stage/llm.json
+gui_config.json
+2.json
+.env
+.env.*
+
+# Runtime working directories & PDF artifacts
+.work_*/
+*.pdf
+*.toc_summary.md
+llm_trace.md
+process_report.txt
+process_manifest.json
+output/
+out/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
