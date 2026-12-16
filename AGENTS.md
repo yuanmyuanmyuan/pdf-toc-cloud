@@ -1,6 +1,6 @@
 # AGENTS.md — AI 编程助手环境配置与开发指引
 
-当用户要求你克隆、部署或运行本仓库（`pdf-toc-two-stage`）时，请按以下规则自动适配本机硬件环境，不要盲目安装 CPU 版 `paddlepaddle`：
+当用户要求你克隆、部署或运行本仓库（`pdf-toc-two-stage`）时，请按以下规则自动适配本机硬件环境。**本项目必须使用 GPU 版 `paddlepaddle-gpu`，严禁在有 NVIDIA 显卡的机器上安装 CPU 版 `paddlepaddle`（CPU 版速度极慢，基本无法实际使用）**：
 
 ## 1. 自动检测显卡与选择 PaddlePaddle 版本
 
@@ -11,7 +11,7 @@
 | **RTX 20 / 30 / 40 系**（或其他 NVIDIA GPU 且 `CUDA Version >= 12.6`） | `pip install paddlepaddle-gpu -i https://www.paddlepaddle.org.cn/packages/stable/cu126/` |
 | **RTX 50 系（Blackwell，sm_120）**（`CUDA Version >= 12.8`） | `pip install paddlepaddle-gpu -i https://www.paddlepaddle.org.cn/packages/stable/cu129/` |
 | **旧版 NVIDIA 驱动**（`11.8 <= CUDA Version < 12.6`） | `pip install paddlepaddle-gpu -i https://www.paddlepaddle.org.cn/packages/stable/cu118/` |
-| **无 NVIDIA 显卡**（AMD / Intel 核显 / macOS） | `pip install paddlepaddle` |
+| **无 NVIDIA 显卡** | 不支持正常生产运行（可明确告知用户需要 NVIDIA GPU；仅开发调试单测时可装 `pip install paddlepaddle`） |
 
 > 若上述官方源版本变动导致安装失败，请先联网查阅 PaddlePaddle 官网最新对应 CUDA 版本的 pip 安装索引，再为当前 Python 版本选择兼容的 `paddlepaddle-gpu` wheel。
 

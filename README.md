@@ -139,7 +139,7 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-安装 PaddlePaddle（**强烈推荐 NVIDIA GPU 版本**，RTX 3060 实测比 CPU 版快 10 倍以上；不同显卡/驱动对应不同 CUDA 源，可先运行 `nvidia-smi` 查看右上角 `CUDA Version`）：
+> **硬件要求（必须使用 NVIDIA GPU）**：本工具需要连续执行二分页眉页脚 OCR 与前段全页目录扫描，**必须安装 `paddlepaddle-gpu`（NVIDIA 独立显卡）**；CPU 版耗时极长，实际基本无法使用。请先运行 `nvidia-smi` 查看右上角 `CUDA Version`，按显卡架构选择对应安装源：
 
 ```bash
 # 1) RTX 20/30/40 系等（CUDA Version >= 12.6，推荐默认，自带 CUDA/cuDNN 运行库）：
@@ -150,16 +150,13 @@ pip install paddlepaddle-gpu -i https://www.paddlepaddle.org.cn/packages/stable/
 
 # 3) 老驱动/老卡（CUDA Version 11.x）：
 pip install paddlepaddle-gpu -i https://www.paddlepaddle.org.cn/packages/stable/cu118/
-
-# 4) 无 NVIDIA 独显（AMD / 核显 / macOS）：
-pip install paddlepaddle
 ```
 
 > **使用 AI 编程助手（Antigravity / Cursor / Claude Code / Codex 等）一键部署**：
 > 仓库根目录已内置 [`AGENTS.md`](AGENTS.md)。直接把下面这句话发给你的 AI 助手即可自动适配显卡完成安装：
 >
 > ```text
-> 请阅读本仓库的 AGENTS.md 和 README.md：先用 nvidia-smi 检查我的显卡型号和 CUDA 版本，创建虚拟环境，安装 requirements.txt 以及匹配我显卡架构的 paddlepaddle-gpu（若无 NVIDIA 显卡则装 CPU 版），验证 GPU 可用并运行单元测试。
+> 请阅读本仓库的 AGENTS.md 和 README.md：先用 nvidia-smi 检查我的 NVIDIA 显卡型号和 CUDA 版本，创建虚拟环境，安装 requirements.txt 以及匹配我显卡架构的 paddlepaddle-gpu（严禁装成 CPU 版），验证 GPU 可用并运行单元测试。
 > ```
 
 ### 2. 配置大模型 API
