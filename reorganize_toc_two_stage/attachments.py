@@ -3,7 +3,10 @@ from __future__ import annotations
 from pathlib import Path
 import re
 
-import fitz
+try:
+    import pymupdf as fitz
+except ImportError:
+    import fitz  # type: ignore[no-redef]
 
 TARGET_FILENAMES = {
     "annas_archive_metadata.json.zst",

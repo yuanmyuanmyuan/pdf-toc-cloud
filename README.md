@@ -80,13 +80,14 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-安装 PaddlePaddle（推荐 NVIDIA GPU 版本以获得高速 OCR，无 GPU 可装 CPU 版）：
+安装 PaddlePaddle（**强烈推荐 NVIDIA GPU 版本**，RTX 3060 实测比 CPU 版快 10 倍以上，无 GPU 时再装 CPU 版）：
 
 ```bash
-# CPU 版示例
-pip install paddlepaddle
+# NVIDIA GPU 版（CUDA 12.6，自带 CUDA/cuDNN 运行库，无需单独装 CUDA Toolkit，推荐）：
+pip install paddlepaddle-gpu -i https://www.paddlepaddle.org.cn/packages/stable/cu126/
 
-# GPU 版请根据本地 CUDA 版本参考 PaddlePaddle 官方安装命令
+# 仅 CPU 环境（较慢，仅建议无独显时使用）：
+pip install paddlepaddle
 ```
 
 ### 2. 配置大模型 API
@@ -117,6 +118,8 @@ cp llm.example.json llm.json
 
 ### 3. 启动程序
 
+#### 方式一：桌面图形界面（GUI 模式）
+
 ```bash
 python -m reorganize_toc_two_stage
 ```
@@ -126,6 +129,28 @@ python -m reorganize_toc_two_stage
 2. 可先点击 **「清单判断」** 预览待处理书单与原因（不调用 OCR/API）；
 3. 指定输出目录，点击开始批量处理（如需重写已有目录，勾选「强制清除现有目录并重新处理」）；
 4. 处理完成后，可通过 **「回迁成功件」** 按 `process_manifest.json` 整批覆盖回迁。
+
+#### 方式二：无界面命令行（CLI 模式，适合 SSH / 批处理脚本）
+
+```bash
+# 处理单本 PDF 或整个文件夹
+python -m reorganize_toc_two_stage --input ./books --output ./out --config ./llm.json
+
+# 强制清除已有目录并重新识别，且不保留中间目录
+python -m reorganize_toc_two_stage -i ./books -o ./out --force --no-keep-intermediates
+```
+
+---
+
+## 实测效果（RTX 3060 Laptop GPU）
+
+在全彩扫描版教材（清空原书全部书签至 0 条）上的端到端实测表现（`qwen3-vl-plus` + `qwen3.7-flash` + `PP-OCRv4 GPU`）：
+
+| 测试书籍 | 总页数 | 原书书签 | 自动识别书签 | 页码偏移 | 总耗时 | 效果说明 |
+| --- | :-: | :-: | :-: | :-: | :-: | --- |
+| 《心理学与生活（第19版）》 | 679 页 | 24 条（仅一级） | **398 条**（三级） | `offset=34` | 194.4s | 精准命中第 1 章物理页 35，还原完整三级目录 |
+| 《气象学与生活》 | 394 页 | 427 条 | **420 条**（三级） | `offset=12` | 214.3s | 抽查第 1 章前 15 条含知识窗，层级与页码 100% 对齐 |
+| 《生物学与生活 原书第10版》 | 506 页 | 492 条 | **596 条**（三级） | `offset=19` | 269.8s | 15 页目录拆 6 组并发识别，第 1 章物理页 20 精准命中 |
 
 ---
 

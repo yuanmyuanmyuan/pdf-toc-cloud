@@ -4,7 +4,10 @@ import re
 from pathlib import Path
 from typing import Any
 
-import fitz  # PyMuPDF
+try:
+    import pymupdf as fitz  # PyMuPDF
+except ImportError:
+    import fitz  # type: ignore[no-redef]
 
 from reorganize_toc_two_stage.page_map import load_page_map, resolve_printed_page
 

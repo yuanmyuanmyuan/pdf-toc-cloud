@@ -6,7 +6,10 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Callable
 
-import fitz
+try:
+    import pymupdf as fitz
+except ImportError:
+    import fitz  # type: ignore[no-redef]
 import numpy as np
 
 

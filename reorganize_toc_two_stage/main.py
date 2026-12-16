@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
@@ -14,7 +15,10 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-import fitz
+try:
+    import pymupdf as fitz
+except ImportError:
+    import fitz  # type: ignore[no-redef]
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -204,9 +208,14 @@ def _write_text(path: Path, lines: list[str]) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _safe_dir_name(stem: str) -> str:
+    cleaned = stem.rstrip(" .")
+    return cleaned or "untitled"
+
+
 def output_pdf_path(out_root: Path, relative_pdf: str) -> Path:
     relative_path = Path(relative_pdf)
-    return out_root / relative_path.stem / relative_path.name
+    return out_root / _safe_dir_name(relative_path.stem) / relative_path.name
 
 
 class App(tk.Tk):
@@ -618,7 +627,7 @@ class App(tk.Tk):
 
                         out_pdf = output_pdf_path(out_root, rel_path)
                         out_pdf.parent.mkdir(parents=True, exist_ok=True)
-                        work_dir = out_pdf.parent / f".work_{out_pdf.stem}"
+                        work_dir = out_pdf.parent / f".work_{_safe_dir_name(out_pdf.stem)}"
                         work_dir.mkdir(parents=True, exist_ok=True)
                         working_pdf = work_dir / pdf.name
                         shutil.copy2(pdf, working_pdf)
@@ -1360,8 +1369,132 @@ class App(tk.Tk):
         messagebox.showerror("运行失败", err)
 
 
-def main() -> None:
+class _SimpleVar:
+    def __init__(self, value: object = "") -> None:
+        self._value = value
+
+    def get(self) -> object:
+        return self._value
+
+
+class _HeadlessApp(App):
+    def __init__(self, cfg: dict[str, object], retain_intermediates: bool = True, force_rebuild: bool = False) -> None:
+        self.stop_event = threading.Event()
+        self.api_base_var = _SimpleVar(str(cfg.get("api_base", "https://dashscope.aliyuncs.com/compatible-mode/v1")))
+        self.api_key_var = _SimpleVar(str(cfg.get("api_key", "")))
+        self.model_var = _SimpleVar(str(cfg.get("model", "qwen3-vl-plus")))
+        self.content_api_base_var = _SimpleVar(
+            str(cfg.get("content_api_base", cfg.get("api_base", "https://dashscope.aliyuncs.com/compatible-mode/v1")))
+        )
+        self.content_api_key_var = _SimpleVar(str(cfg.get("content_api_key", cfg.get("api_key", ""))))
+        self.content_model_var = _SimpleVar(str(cfg.get("content_model", "qwen3.7-flash")))
+        self._timeout = int(cfg.get("llm_timeout_sec", 900) or 900)
+        self.retain_intermediates_var = _SimpleVar(retain_intermediates)
+        self.force_rebuild_toc_var = _SimpleVar(force_rebuild)
+
+    def _llm_timeout_sec(self) -> int:
+        return self._timeout
+
+    def append_log(self, msg: str) -> None:
+        print(msg, flush=True)
+
+    def after(self, _delay: int, fn: Callable[..., object], *args: object) -> None:
+        fn(*args)
+
+
+def _run_cli(args: argparse.Namespace) -> int:
+    input_path = Path(args.input).resolve()
+    out_root = Path(args.output).resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    if args.config:
+        cfg_path = Path(args.config).resolve()
+        if not cfg_path.exists():
+            print(f"[错误] 配置文件不存在: {cfg_path}", file=sys.stderr)
+            return 2
+        cfg: dict[str, object] = json.loads(cfg_path.read_text(encoding="utf-8"))
+    else:
+        cfg = load_api_config_from_2json()
+        # Also pick up content_* keys from llm.json if present
+        for cand in (Path(__file__).with_name("llm.json"), Path.cwd() / "llm.json"):
+            if cand.exists():
+                raw = json.loads(cand.read_text(encoding="utf-8"))
+                for k in ("content_api_base", "content_api_key", "content_model"):
+                    if isinstance(raw.get(k), str) and raw[k].strip():
+                        cfg.setdefault(k, raw[k].strip())
+                break
+
+    if not str(cfg.get("api_key", "")).strip():
+        print("[错误] 未找到有效的 api_key，请通过 --config 指定 llm.json 或在工作目录放置 llm.json", file=sys.stderr)
+        return 2
+
+    if input_path.is_file() and input_path.suffix.lower() == ".pdf":
+        pdfs = [input_path]
+        base_dir = input_path.parent
+    elif input_path.is_dir():
+        pdfs = sorted(input_path.rglob("*.pdf"))
+        base_dir = input_path
+    else:
+        print(f"[错误] 无效的输入路径: {input_path}", file=sys.stderr)
+        return 2
+
+    if not pdfs:
+        print(f"[提示] 未找到任何 PDF 文件: {input_path}")
+        return 0
+
+    retain = not args.no_keep_intermediates
+    runner = _HeadlessApp(cfg, retain_intermediates=retain, force_rebuild=args.force)
+    failed = 0
+    for idx, pdf in enumerate(pdfs, 1):
+        rel_path = str(pdf.relative_to(base_dir))
+        print(f"\n[{idx}/{len(pdfs)}] 处理: {pdf.name}", flush=True)
+        try:
+            page_count = pdf_page_count(pdf)
+            toc_count, numeric_toc_count = toc_item_stats(pdf)
+            needs_proc = args.force or toc_count == 0 or (numeric_toc_count >= 20 and numeric_toc_count / max(1, toc_count) >= 0.8)
+            if not needs_proc:
+                print(f"[跳过] {pdf.name}: 已有正常目录（{toc_count} 条），如需重做请加 --force", flush=True)
+                continue
+
+            out_pdf = output_pdf_path(out_root, rel_path)
+            out_pdf.parent.mkdir(parents=True, exist_ok=True)
+            work_dir = out_pdf.parent / f".work_{_safe_dir_name(out_pdf.stem)}"
+            work_dir.mkdir(parents=True, exist_ok=True)
+            working_pdf = work_dir / pdf.name
+            shutil.copy2(pdf, working_pdf)
+            clear_pdf_toc_in_place(working_pdf)
+
+            t0 = time.perf_counter()
+            result = runner._process_pdf(working_pdf, out_pdf, work_dir, page_count, 20)
+            elapsed = time.perf_counter() - t0
+            if not retain:
+                shutil.rmtree(work_dir, ignore_errors=True)
+            print(f"[成功] {pdf.name} -> {out_pdf} ({result}, {elapsed:.1f}s)", flush=True)
+        except Exception as exc:
+            failed += 1
+            print(f"[失败] {pdf.name}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+
+    return 1 if failed else 0
+
+
+def main(argv: list[str] | None = None) -> None:
     ensure_utf8_runtime()
+    parser = argparse.ArgumentParser(
+        prog="python -m reorganize_toc_two_stage",
+        description="PDF 目录两阶段识别工具（不传参数时启动图形界面，传入 --input/--output 时以无界面命令行模式运行）",
+    )
+    parser.add_argument("--input", "-i", help="单本 PDF 路径或待处理 PDF 根目录（CLI 模式）")
+    parser.add_argument("--output", "-o", help="输出根目录（CLI 模式必填）")
+    parser.add_argument("--config", "-c", help="llm.json 配置文件路径（默认读取当前目录或包目录的 llm.json）")
+    parser.add_argument("--force", action="store_true", help="强制清除已有目录并重新识别")
+    parser.add_argument("--no-keep-intermediates", action="store_true", help="处理完成后不保留 .work_* 中间件目录")
+    args = parser.parse_args(argv)
+
+    if args.input:
+        if not args.output:
+            parser.error("CLI 模式下必须同时指定 --output / -o")
+        sys.exit(_run_cli(args))
+
     App().mainloop()
 
 
