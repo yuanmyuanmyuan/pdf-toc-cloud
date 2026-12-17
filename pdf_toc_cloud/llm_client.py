@@ -154,6 +154,7 @@ def chat_with_images(
     image_paths: list[Path],
     timeout_sec: int = 900,
     enable_thinking: bool | None = None,
+    use_global_semaphore: bool = True,
 ) -> str:
     url = f"{api_base.rstrip('/')}/chat/completions"
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
@@ -167,7 +168,10 @@ def chat_with_images(
             payload["thinking"] = {"type": "enabled" if enable_thinking else "disabled"}
         elif "dashscope" in base_lower:
             payload["enable_thinking"] = enable_thinking
-    with _GLOBAL_API_SEMAPHORE:
+    if use_global_semaphore:
+        with _GLOBAL_API_SEMAPHORE:
+            resp = _HTTP_SESSION.post(url, headers=headers, data=json.dumps(payload), timeout=(60, timeout_sec))
+    else:
         resp = _HTTP_SESSION.post(url, headers=headers, data=json.dumps(payload), timeout=(60, timeout_sec))
     if resp.status_code >= 400:
         raise RuntimeError(f"LLM request failed: {resp.status_code} {resp.reason}; body={resp.text[:2000]}")

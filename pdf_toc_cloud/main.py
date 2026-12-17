@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -622,44 +622,56 @@ class App(tk.Tk):
                     self.after(0, self.append_log, "[需要处理的PDF] 无")
                 self.after(0, self.status_var.set, f"开始处理 {len(pending)} 个PDF...")
 
-                jobs_lock = threading.Lock()
-                book_workers = min(len(pending), 4) if len(pending) >= 2 else 1
-                self._active_books = book_workers
+                self._active_books = 1
+                prepared_pending: list[
+                    tuple[int, Path, str, int, int, int, int, str, Path, Path]
+                ] = []
+                for index, (pdf, rel_path, page_count, toc_count, numeric_toc_count, threshold, reason) in enumerate(pending, 1):
+                    out_pdf = output_pdf_path(out_root, rel_path)
+                    out_pdf.parent.mkdir(parents=True, exist_ok=True)
+                    work_dir = out_pdf.parent / f".work_{_safe_dir_name(out_pdf.stem)}"
+                    work_dir.mkdir(parents=True, exist_ok=True)
+                    prepared_pending.append(
+                        (index, pdf, rel_path, page_count, toc_count, numeric_toc_count, threshold, reason, out_pdf, work_dir)
+                    )
 
-                def _process_one_pending(item: tuple[int, tuple[Path, str, int, int, int, int, str]]) -> None:
-                    index, (pdf, rel_path, page_count, toc_count, numeric_toc_count, threshold, reason) = item
-                    if self.stop_event.is_set():
-                        raise RuntimeError("用户请求停止")
-                    self.after(0, self.append_log, f"[开始处理] ({index}/{len(pending)}) {pdf}")
-                    attachments_removed = 0
-                    out_pdf: Path | None = None
-                    work_dir: Path | None = None
-                    try:
-                        attachments_removed = clean_target_attachments_in_place(pdf)
-                        if attachments_removed:
-                            self.after(0, self.append_log, f"[附件清理] {pdf.name}: removed={attachments_removed}")
-                        else:
-                            self.after(0, self.append_log, f"[附件清理] {pdf.name}: none")
+                with ThreadPoolExecutor(max_workers=1, thread_name_prefix="lineA-pagemap") as page_map_pool:
+                    pm_futures = {
+                        index: page_map_pool.submit(self._run_page_map_for_pdf, pdf, work_dir, page_count)
+                        for index, pdf, _rel, page_count, _tc, _ntc, _th, _rsn, _out_pdf, work_dir in prepared_pending
+                    }
+                    for index, pdf, rel_path, page_count, toc_count, numeric_toc_count, threshold, reason, out_pdf, work_dir in prepared_pending:
+                        if self.stop_event.is_set():
+                            raise RuntimeError("用户请求停止")
+                        self.after(0, self.append_log, f"[开始处理] ({index}/{len(pending)}) {pdf}")
+                        attachments_removed = 0
+                        try:
+                            attachments_removed = clean_target_attachments_in_place(pdf)
+                            if attachments_removed:
+                                self.after(0, self.append_log, f"[附件清理] {pdf.name}: removed={attachments_removed}")
+                            else:
+                                self.after(0, self.append_log, f"[附件清理] {pdf.name}: none")
 
-                        self.after(
-                            0,
-                            self.append_log,
-                            f"[目录判断] {pdf.name}: 目录条目={toc_count}，纯数字条目={numeric_toc_count}/{threshold}，原因={reason_zh(reason)}，需要处理=是",
-                        )
+                            self.after(
+                                0,
+                                self.append_log,
+                                f"[目录判断] {pdf.name}: 目录条目={toc_count}，纯数字条目={numeric_toc_count}/{threshold}，原因={reason_zh(reason)}，需要处理=是",
+                            )
 
-                        out_pdf = output_pdf_path(out_root, rel_path)
-                        out_pdf.parent.mkdir(parents=True, exist_ok=True)
-                        work_dir = out_pdf.parent / f".work_{_safe_dir_name(out_pdf.stem)}"
-                        work_dir.mkdir(parents=True, exist_ok=True)
-
-                        result = self._process_pdf(pdf, out_pdf, work_dir, page_count, threshold)
-                        retained_work_dir: str | None = None
-                        if self.retain_intermediates_var.get():
-                            retained_work_dir = str(work_dir)
-                            self.after(0, self.append_log, f"[中间件保留] {retained_work_dir}")
-                        else:
-                            shutil.rmtree(work_dir, ignore_errors=True)
-                        with jobs_lock:
+                            result = self._process_pdf(
+                                pdf,
+                                out_pdf,
+                                work_dir,
+                                page_count,
+                                threshold,
+                                page_map_future=pm_futures[index],
+                            )
+                            retained_work_dir: str | None = None
+                            if self.retain_intermediates_var.get():
+                                retained_work_dir = str(work_dir)
+                                self.after(0, self.append_log, f"[中间件保留] {retained_work_dir}")
+                            else:
+                                shutil.rmtree(work_dir, ignore_errors=True)
                             jobs.append(
                                 PdfJobResult(
                                     source=str(pdf),
@@ -674,18 +686,17 @@ class App(tk.Tk):
                                     work_dir=retained_work_dir,
                                 )
                             )
-                        self.after(0, self.append_log, f"[完成] {pdf.name} -> {result}")
-                    except Exception as exc:
-                        if out_pdf is not None and out_pdf.exists():
-                            try:
-                                out_pdf.unlink()
-                            except Exception:
-                                pass
-                        retained_work_dir = str(work_dir) if work_dir is not None and work_dir.exists() else None
-                        if retained_work_dir and not self.retain_intermediates_var.get():
-                            shutil.rmtree(work_dir, ignore_errors=True)
-                            retained_work_dir = None
-                        with jobs_lock:
+                            self.after(0, self.append_log, f"[完成] {pdf.name} -> {result}")
+                        except Exception as exc:
+                            if out_pdf.exists():
+                                try:
+                                    out_pdf.unlink()
+                                except Exception:
+                                    pass
+                            retained_work_dir = str(work_dir) if work_dir.exists() else None
+                            if retained_work_dir and not self.retain_intermediates_var.get():
+                                shutil.rmtree(work_dir, ignore_errors=True)
+                                retained_work_dir = None
                             jobs.append(
                                 PdfJobResult(
                                     source=str(pdf),
@@ -701,16 +712,9 @@ class App(tk.Tk):
                                     work_dir=retained_work_dir,
                                 )
                             )
-                        self.after(0, self.append_log, f"[错误] {pdf.name}: {exc}")
-                        if retained_work_dir:
-                            self.after(0, self.append_log, f"[中间件保留] {retained_work_dir}")
-
-                if book_workers >= 2:
-                    with ThreadPoolExecutor(max_workers=book_workers, thread_name_prefix="book-cloud-gui") as book_pool:
-                        list(book_pool.map(_process_one_pending, enumerate(pending, 1)))
-                else:
-                    for item in enumerate(pending, 1):
-                        _process_one_pending(item)
+                            self.after(0, self.append_log, f"[错误] {pdf.name}: {exc}")
+                            if retained_work_dir:
+                                self.after(0, self.append_log, f"[中间件保留] {retained_work_dir}")
 
                 elapsed_seconds = time.perf_counter() - started_at
                 elapsed_text = format_elapsed(elapsed_seconds)
@@ -830,7 +834,79 @@ class App(tk.Tk):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _process_pdf(self, working_pdf: Path, out_pdf: Path, work_dir: Path, page_count: int, threshold: int) -> str:
+    def _run_page_map_for_pdf(self, working_pdf: Path, work_dir: Path, page_count: int) -> tuple[Path, int, int]:
+        if page_count < 7:
+            raise RuntimeError("PDF页数过少，无法按M-3/M/M+3建立中间页锚点")
+
+        def log(msg: str) -> None:
+            self.after(0, self.append_log, f"[{working_pdf.name}] {msg}")
+
+        def call_llm_line_a(stage: str, prompt: str, image_paths: list[Path]) -> str:
+            trace_path = work_dir / "llm_trace.md"
+            api_base = self.api_base_var.get().strip()
+            model = self.model_var.get().strip()
+            append_llm_trace(
+                trace_path=trace_path,
+                stage=stage,
+                api_base=api_base,
+                model=model,
+                prompt=prompt,
+                reply="请求已发送，等待服务端返回。",
+                image_paths=image_paths,
+                event="请求",
+            )
+            try:
+                reply = chat_with_images(
+                    api_base=api_base,
+                    api_key=self.api_key_var.get().strip(),
+                    model=model,
+                    prompt=prompt,
+                    image_paths=image_paths,
+                    timeout_sec=self._llm_timeout_sec(),
+                    enable_thinking=False,
+                    use_global_semaphore=False,
+                )
+            except Exception as exc:
+                append_llm_trace(
+                    trace_path=trace_path,
+                    stage=stage,
+                    api_base=api_base,
+                    model=model,
+                    prompt=prompt,
+                    reply=f"{type(exc).__name__}: {exc}",
+                    image_paths=image_paths,
+                    event="异常",
+                )
+                raise
+            append_llm_trace(
+                trace_path=trace_path,
+                stage=stage,
+                api_base=api_base,
+                model=model,
+                prompt=prompt,
+                reply=reply,
+                image_paths=image_paths,
+                event="响应",
+            )
+            return reply
+
+        return build_cloud_page_map(
+            pdf_path=working_pdf,
+            total_pages=page_count,
+            out_dir=work_dir,
+            call_llm=call_llm_line_a,
+            logger=log,
+        )
+
+    def _process_pdf(
+        self,
+        working_pdf: Path,
+        out_pdf: Path,
+        work_dir: Path,
+        page_count: int,
+        threshold: int,
+        page_map_future: Future[tuple[Path, int, int]] | None = None,
+    ) -> str:
         def log(msg: str) -> None:
             self.after(0, self.append_log, f"[{working_pdf.name}] {msg}")
 
@@ -947,30 +1023,36 @@ class App(tk.Tk):
             raise RuntimeError("PDF页数过少，无法按M-3/M/M+3建立中间页锚点")
 
         ensure_not_stopped()
-        page_map_path, body_start_physical, page_offset = build_cloud_page_map(
-            pdf_path=working_pdf,
-            total_pages=total_pages,
-            out_dir=work_dir,
-            call_llm=call_llm,
-            logger=log,
-        )
+        local_pm_pool: ThreadPoolExecutor | None = None
+        if page_map_future is None:
+            local_pm_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lineA-pagemap")
+            page_map_future = local_pm_pool.submit(self._run_page_map_for_pdf, working_pdf, work_dir, total_pages)
 
-        ensure_not_stopped()
-        toc_start_physical: int | None = None
-        toc_end_physical: int | None = None
-        fallback_reason = ""
-        grid_reply = ""
         try:
-            toc_start_physical, toc_end_physical, grid_reply = locate_toc_range_via_grid(
-                pdf_path=working_pdf,
-                body_start_physical=body_start_physical,
-                out_dir=work_dir,
-                call_llm=call_llm,
-            )
-            log(f"[云端定位] 网格拼图命中详细目录范围: {toc_start_physical}-{toc_end_physical}")
-        except Exception as exc:
-            fallback_reason = str(exc)
-            log(f"[目录兜底] 云端网格定位未命中({fallback_reason})，将正文前全部页面 1-{body_start_physical - 1} 送视觉模型识别")
+            body_start_now: int | None = page_map_future.result()[1] if page_map_future.done() else None
+            ensure_not_stopped()
+            toc_start_physical: int | None = None
+            toc_end_physical: int | None = None
+            fallback_reason = ""
+            grid_reply = ""
+            try:
+                toc_start_physical, toc_end_physical, grid_reply = locate_toc_range_via_grid(
+                    pdf_path=working_pdf,
+                    body_start_physical=body_start_now,
+                    out_dir=work_dir,
+                    call_llm=call_llm,
+                    total_pages=total_pages,
+                    resolve_body_start=lambda: page_map_future.result()[1],
+                )
+                page_map_path, body_start_physical, page_offset = page_map_future.result()
+                log(f"[云端定位] 网格拼图命中详细目录范围: {toc_start_physical}-{toc_end_physical}")
+            except Exception as exc:
+                page_map_path, body_start_physical, page_offset = page_map_future.result()
+                fallback_reason = str(exc)
+                log(f"[目录兜底] 云端网格定位未命中({fallback_reason})，将正文前全部页面 1-{body_start_physical - 1} 送视觉模型识别")
+        finally:
+            if local_pm_pool is not None:
+                local_pm_pool.shutdown(wait=True)
 
         toc_start_idx = (toc_start_physical - 1) if toc_start_physical is not None else 0
         toc_end_idx = (toc_end_physical - 1) if toc_end_physical is not None else max(0, body_start_physical - 2)
@@ -1400,43 +1482,49 @@ def _run_cli(args: argparse.Namespace) -> int:
     runner = _HeadlessApp(cfg, retain_intermediates=retain, force_rebuild=args.force)
     failed = 0
 
-    def _run_one_pdf(idx: int, pdf: Path) -> bool:
+    runner._active_books = 1
+    prepared_cli: list[tuple[int, Path, Path, Path, int]] = []
+    for idx, pdf in enumerate(pdfs, 1):
         rel_path = str(pdf.relative_to(base_dir))
-        print(f"\n[{idx}/{len(pdfs)}] 处理: {pdf.name}", flush=True)
         try:
             page_count = pdf_page_count(pdf)
             toc_count, numeric_toc_count = toc_item_stats(pdf)
             needs_proc = args.force or toc_count == 0 or (numeric_toc_count >= 20 and numeric_toc_count / max(1, toc_count) >= 0.8)
             if not needs_proc:
                 print(f"[跳过] {pdf.name}: 已有正常目录（{toc_count} 条），如需重做请加 --force", flush=True)
-                return True
-
+                continue
             out_pdf = output_pdf_path(out_root, rel_path)
             out_pdf.parent.mkdir(parents=True, exist_ok=True)
             work_dir = out_pdf.parent / f".work_{_safe_dir_name(out_pdf.stem)}"
             work_dir.mkdir(parents=True, exist_ok=True)
-
-            t0 = time.perf_counter()
-            result = runner._process_pdf(pdf, out_pdf, work_dir, page_count, 20)
-            elapsed = time.perf_counter() - t0
-            if not retain:
-                shutil.rmtree(work_dir, ignore_errors=True)
-            print(f"[成功] {pdf.name} -> {out_pdf} ({result}, {elapsed:.1f}s)", flush=True)
-            return True
+            prepared_cli.append((idx, pdf, out_pdf, work_dir, page_count))
         except Exception as exc:
             print(f"[失败] {pdf.name}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-            return False
+            failed += 1
 
-    if len(pdfs) >= 2:
-        book_workers = min(len(pdfs), 4)
-        runner._active_books = book_workers
-        with ThreadPoolExecutor(max_workers=book_workers, thread_name_prefix="book-cloud") as book_pool:
-            results = list(book_pool.map(lambda pair: _run_one_pdf(pair[0], pair[1]), enumerate(pdfs, 1)))
-        failed = sum(1 for ok in results if not ok)
-    else:
-        runner._active_books = 1
-        for idx, pdf in enumerate(pdfs, 1):
-            if not _run_one_pdf(idx, pdf):
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="lineA-pagemap") as page_map_pool:
+        pm_futures = {
+            idx: page_map_pool.submit(runner._run_page_map_for_pdf, pdf, work_dir, page_count)
+            for idx, pdf, _out_pdf, work_dir, page_count in prepared_cli
+        }
+        for idx, pdf, out_pdf, work_dir, page_count in prepared_cli:
+            print(f"\n[{idx}/{len(pdfs)}] 处理: {pdf.name}", flush=True)
+            try:
+                t0 = time.perf_counter()
+                result = runner._process_pdf(
+                    pdf,
+                    out_pdf,
+                    work_dir,
+                    page_count,
+                    20,
+                    page_map_future=pm_futures[idx],
+                )
+                elapsed = time.perf_counter() - t0
+                if not retain:
+                    shutil.rmtree(work_dir, ignore_errors=True)
+                print(f"[成功] {pdf.name} -> {out_pdf} ({result}, {elapsed:.1f}s)", flush=True)
+            except Exception as exc:
+                print(f"[失败] {pdf.name}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
                 failed += 1
 
     return 1 if failed else 0

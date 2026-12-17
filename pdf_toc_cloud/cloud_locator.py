@@ -166,14 +166,19 @@ def build_cloud_page_map(
 
 def locate_toc_range_via_grid(
     pdf_path: Path,
-    body_start_physical: int,
+    body_start_physical: int | None,
     out_dir: Path,
     call_llm: Callable[[str, str, list[Path]], str],
     *,
     max_front_pages: int = 45,
+    total_pages: int = 0,
+    resolve_body_start: Callable[[], int] | None = None,
 ) -> tuple[int, int, str]:
     """Locate Detailed Contents [start, end] physical pages via 3x3 labeled thumbnail grids."""
-    upper = max(1, min(body_start_physical - 1, max_front_pages))
+    if body_start_physical is not None:
+        upper = max(1, min(body_start_physical - 1, max_front_pages))
+    else:
+        upper = max(1, min(total_pages if total_pages > 0 else max_front_pages, max_front_pages))
     front_pages = list(range(1, upper + 1))
     sheets = render_page_grid_sheets(
         pdf_path,
@@ -188,6 +193,8 @@ def locate_toc_range_via_grid(
     if not sheets:
         raise RuntimeError("正文之前没有可渲染的页面")
     reply = call_llm("云端网格拼图目录范围定位", GRID_TOC_RANGE_PROMPT, sheets)
+    if body_start_physical is None:
+        body_start_physical = resolve_body_start() if resolve_body_start is not None else (upper + 1)
     m_start = _START_TAG_RE.search(reply or "")
     m_end = _END_TAG_RE.search(reply or "")
     if not m_start or not m_end:
