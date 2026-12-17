@@ -30,24 +30,16 @@ from pdf_toc_cloud.attachments import (
     pdf_page_count,
     toc_item_stats,
 )
+from pdf_toc_cloud.cloud_locator import build_cloud_page_map, locate_toc_range_via_grid
 from pdf_toc_cloud.llm_client import (
-    DEFAULT_MID_PAGE_ANCHOR_PROMPT,
     append_llm_trace,
-    build_toc_start_prompt,
     chat_with_images,
-    extract_mid_page_anchor_map,
-    extract_toc_start_page,
     extract_toc_block,
-    infer_mid_printed_page,
 )
-from pdf_toc_cloud.ocr_runtime import FAST_DEVICE_MODE, FAST_OCR_SCALE, FAST_OCR_VERSION, TOC_OCR_VERSION, build_ocr
-from pdf_toc_cloud.page_map import build_page_map
 from pdf_toc_cloud.toc_apply import apply_toc, parse_toc_markdown
 from pdf_toc_cloud.toc_recognition import recognize_front_matter_toc, recognize_two_stage
-from pdf_toc_cloud.toc_scan import (
-    keep_first_candidates_per_consecutive_run,
-    scan_toc_candidate_pages,
-)
+
+CLOUD_RENDER_SCALE = 1.3
 
 
 @dataclass
@@ -630,7 +622,12 @@ class App(tk.Tk):
                     self.after(0, self.append_log, "[需要处理的PDF] 无")
                 self.after(0, self.status_var.set, f"开始处理 {len(pending)} 个PDF...")
 
-                for index, (pdf, rel_path, page_count, toc_count, numeric_toc_count, threshold, reason) in enumerate(pending, 1):
+                jobs_lock = threading.Lock()
+                book_workers = min(len(pending), 4) if len(pending) >= 2 else 1
+                self._active_books = book_workers
+
+                def _process_one_pending(item: tuple[int, tuple[Path, str, int, int, int, int, str]]) -> None:
+                    index, (pdf, rel_path, page_count, toc_count, numeric_toc_count, threshold, reason) = item
                     if self.stop_event.is_set():
                         raise RuntimeError("用户请求停止")
                     self.after(0, self.append_log, f"[开始处理] ({index}/{len(pending)}) {pdf}")
@@ -662,20 +659,21 @@ class App(tk.Tk):
                             self.after(0, self.append_log, f"[中间件保留] {retained_work_dir}")
                         else:
                             shutil.rmtree(work_dir, ignore_errors=True)
-                        jobs.append(
-                            PdfJobResult(
-                                source=str(pdf),
-                                output=str(out_pdf),
-                                relative=rel_path,
-                                status="processed",
-                                page_count=page_count,
-                                toc_count=toc_count,
-                                toc_threshold=threshold,
-                                attachments_removed=attachments_removed,
-                                needs_process=True,
-                                work_dir=retained_work_dir,
+                        with jobs_lock:
+                            jobs.append(
+                                PdfJobResult(
+                                    source=str(pdf),
+                                    output=str(out_pdf),
+                                    relative=rel_path,
+                                    status="processed",
+                                    page_count=page_count,
+                                    toc_count=toc_count,
+                                    toc_threshold=threshold,
+                                    attachments_removed=attachments_removed,
+                                    needs_process=True,
+                                    work_dir=retained_work_dir,
+                                )
                             )
-                        )
                         self.after(0, self.append_log, f"[完成] {pdf.name} -> {result}")
                     except Exception as exc:
                         if out_pdf is not None and out_pdf.exists():
@@ -687,24 +685,32 @@ class App(tk.Tk):
                         if retained_work_dir and not self.retain_intermediates_var.get():
                             shutil.rmtree(work_dir, ignore_errors=True)
                             retained_work_dir = None
-                        jobs.append(
-                            PdfJobResult(
-                                source=str(pdf),
-                                output=None,
-                                relative=rel_path,
-                                status="failed",
-                                page_count=page_count,
-                                toc_count=toc_count,
-                                toc_threshold=threshold,
-                                attachments_removed=attachments_removed,
-                                needs_process=True,
-                                error=str(exc),
-                                work_dir=retained_work_dir,
+                        with jobs_lock:
+                            jobs.append(
+                                PdfJobResult(
+                                    source=str(pdf),
+                                    output=None,
+                                    relative=rel_path,
+                                    status="failed",
+                                    page_count=page_count,
+                                    toc_count=toc_count,
+                                    toc_threshold=threshold,
+                                    attachments_removed=attachments_removed,
+                                    needs_process=True,
+                                    error=str(exc),
+                                    work_dir=retained_work_dir,
+                                )
                             )
-                        )
                         self.after(0, self.append_log, f"[错误] {pdf.name}: {exc}")
                         if retained_work_dir:
                             self.after(0, self.append_log, f"[中间件保留] {retained_work_dir}")
+
+                if book_workers >= 2:
+                    with ThreadPoolExecutor(max_workers=book_workers, thread_name_prefix="book-cloud-gui") as book_pool:
+                        list(book_pool.map(_process_one_pending, enumerate(pending, 1)))
+                else:
+                    for item in enumerate(pending, 1):
+                        _process_one_pending(item)
 
                 elapsed_seconds = time.perf_counter() - started_at
                 elapsed_text = format_elapsed(elapsed_seconds)
@@ -937,251 +943,112 @@ class App(tk.Tk):
         finally:
             doc.close()
 
-        scan_lang = "ch"
-        ocr_ver = str(getattr(self, "_ocr_version", FAST_OCR_VERSION) or FAST_OCR_VERSION)
-        ocr_toc, toc_device = build_ocr(scan_lang, ocr_ver, FAST_DEVICE_MODE)
-        ocr_scan = ocr_toc
-        scan_device = toc_device
-        self.after(0, self.append_log, f"[OCR] model={ocr_ver}, toc-device={toc_device}, scan-device={scan_device}, lang={scan_lang}")
-
         if total_pages < 7:
             raise RuntimeError("PDF页数过少，无法按M-3/M/M+3建立中间页锚点")
 
         ensure_not_stopped()
-        mid_physical = max(4, min(total_pages - 3, total_pages // 2))
-        anchor_images: list[Path] = []
-        d = fitz.open(working_pdf)
-        try:
-            for physical_page in (mid_physical - 3, mid_physical, mid_physical + 3):
-                p = work_dir / f"mid_anchor_{physical_page:04d}.png"
-                d.load_page(physical_page - 1).get_pixmap(matrix=fitz.Matrix(2.0, 2.0), alpha=False).save(p)
-                anchor_images.append(p)
-        finally:
-            d.close()
-
-        anchor_reply = call_llm("中间页页码锚点识别", DEFAULT_MID_PAGE_ANCHOR_PROMPT, anchor_images)
-        anchor_page_map = extract_mid_page_anchor_map(anchor_reply)
-        mid_printed = infer_mid_printed_page(anchor_page_map)
-        inferred_body_start = mid_physical - mid_printed + 1
-        is_continued_volume = (mid_printed - mid_physical) > 150
-        if is_continued_volume:
-            raise RuntimeError(
-                "当前 PDF 疑似为续卷，中间页印刷页码无法直接推导本卷正文首页："
-                f"物理页{mid_physical}->印刷页{mid_printed}"
-            )
-        if not (1 <= inferred_body_start <= total_pages):
-            raise RuntimeError(
-                "大模型中间页锚点推断出的正文首页不合理："
-                f"物理页{mid_physical}->印刷页{mid_printed}, 正文首页={inferred_body_start}"
-            )
-        self.after(0, self.append_log, f"[页码映射] 中间锚点: 物理页 {mid_physical} -> 印刷页 {mid_printed}, 三页结果={anchor_page_map}")
-        self.after(0, self.append_log, f"[正文] 锚点推断正文首页={inferred_body_start}")
-
-        body_start_physical = inferred_body_start
-        candidate_rows = scan_toc_candidate_pages(
-            pdf_path=working_pdf,
-            ocr=ocr_toc,
-            scale=FAST_OCR_SCALE,
-            search_end_idx=body_start_physical - 2,
-            profile=None,
-            logger=log,
-            should_stop=self.stop_event.is_set,
-        )
-        all_candidate_physical_pages = [int(row["physical_page"]) for row in candidate_rows]
-        selected_candidate_rows = (
-            keep_first_candidates_per_consecutive_run(candidate_rows, keep_count=3)
-            if len(candidate_rows) > 6
-            else candidate_rows
-        )
-        candidate_physical_pages = [int(row["physical_page"]) for row in selected_candidate_rows]
-        candidate_report_path = work_dir / "toc_start_candidates.json"
-        candidate_report_path.write_text(
-            json.dumps(
-                {
-                    "正文首页": body_start_physical,
-                    "规则命中的全部候选页": candidate_rows,
-                    "送往大模型的候选页": selected_candidate_rows,
-                    "大模型判定目录首页": None,
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        self.after(0, self.append_log, f"[目录候选] 规则命中={all_candidate_physical_pages}")
-        self.after(0, self.append_log, f"[目录候选] 送往大模型={candidate_physical_pages}")
-
-        candidate_images: list[Path] = []
-        d = fitz.open(working_pdf)
-        try:
-            for physical_page in candidate_physical_pages:
-                p = work_dir / f"toc_start_candidate_{physical_page:04d}.png"
-                _save_watermarked_candidate_png(
-                    d.load_page(physical_page - 1),
-                    FAST_OCR_SCALE,
-                    physical_page,
-                    p,
-                )
-                candidate_images.append(p)
-        finally:
-            d.close()
-
-        page_map_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="page-map")
-        page_map_future = page_map_pool.submit(
-            build_page_map,
+        page_map_path, body_start_physical, page_offset = build_cloud_page_map(
             pdf_path=working_pdf,
             total_pages=total_pages,
-            toc_start_physical_page=1,
-            ocr=ocr_scan,
-            scale=FAST_OCR_SCALE,
             out_dir=work_dir,
+            call_llm=call_llm,
             logger=log,
-            should_stop=self.stop_event.is_set,
-            anchor_physical_page=mid_physical,
-            anchor_printed_page=mid_printed,
         )
+
+        ensure_not_stopped()
+        toc_start_physical: int | None = None
+        toc_end_physical: int | None = None
+        fallback_reason = ""
+        grid_reply = ""
         try:
-            toc_start_reply = ""
-            toc_start_physical = None
-            fallback_reason = ""
-            if candidate_physical_pages:
+            toc_start_physical, toc_end_physical, grid_reply = locate_toc_range_via_grid(
+                pdf_path=working_pdf,
+                body_start_physical=body_start_physical,
+                out_dir=work_dir,
+                call_llm=call_llm,
+            )
+            log(f"[云端定位] 网格拼图命中详细目录范围: {toc_start_physical}-{toc_end_physical}")
+        except Exception as exc:
+            fallback_reason = str(exc)
+            log(f"[目录兜底] 云端网格定位未命中({fallback_reason})，将正文前全部页面 1-{body_start_physical - 1} 送视觉模型识别")
+
+        toc_start_idx = (toc_start_physical - 1) if toc_start_physical is not None else 0
+        toc_end_idx = (toc_end_physical - 1) if toc_end_physical is not None else max(0, body_start_physical - 2)
+        toc_images: list[Path] = []
+        d = fitz.open(working_pdf)
+        try:
+            for pno in range(toc_start_idx, toc_end_idx + 1):
                 ensure_not_stopped()
-                toc_start_prompt = build_toc_start_prompt(candidate_physical_pages)
-                toc_start_reply = call_llm("目录首页判断", toc_start_prompt, candidate_images)
-                try:
-                    toc_start_physical = extract_toc_start_page(toc_start_reply, candidate_physical_pages)
-                    if not (1 <= toc_start_physical < body_start_physical):
-                        raise RuntimeError(
-                            f"大模型判定的目录首页不合理：目录首页={toc_start_physical}, "
-                            f"正文首页={body_start_physical}"
-                        )
-                except RuntimeError as exc:
-                    toc_start_physical = None
-                    fallback_reason = str(exc)
-            else:
-                fallback_reason = f"正文首页 {body_start_physical} 之前没有页面命中目录候选规则"
-            candidate_report_path.write_text(
+                p = work_dir / f"toc_{pno + 1:04d}.jpg"
+                pix = d.load_page(pno).get_pixmap(matrix=fitz.Matrix(CLOUD_RENDER_SCALE, CLOUD_RENDER_SCALE), alpha=False)
+                if pix.n > 3:
+                    pix = fitz.Pixmap(fitz.csRGB, pix)
+                pix.save(p, jpg_quality=85)
+                toc_images.append(p)
+        finally:
+            d.close()
+        ensure_not_stopped()
+
+        reextracted_two_stage = False
+        if fallback_reason:
+            actual_toc_pages = list(range(toc_start_idx + 1, toc_end_idx + 2))
+            (work_dir / "toc_fallback.json").write_text(
                 json.dumps(
                     {
+                        "触发原因": fallback_reason,
                         "正文首页": body_start_physical,
-                        "规则命中的全部候选页": candidate_rows,
-                        "送往大模型的候选页": selected_candidate_rows,
-                        "大模型原始回复": toc_start_reply,
-                        "大模型判定目录首页": toc_start_physical,
-                        "兜底原因": fallback_reason,
+                        "发送物理页码": actual_toc_pages,
+                        "状态": "等待两阶段并发识别",
                     },
                     ensure_ascii=False,
                     indent=2,
                 ),
                 encoding="utf-8",
             )
-            toc_start_idx = toc_start_physical - 1 if toc_start_physical is not None else 0
-            toc_end_idx = body_start_physical - 2
-            if not fallback_reason and all_candidate_physical_pages:
-                last_cand_phys = max(all_candidate_physical_pages)
-                # Keep 1 trailing buffer page after last candidate hit, trimming long non-TOC prefaces before body
-                if last_cand_phys + 2 < body_start_physical and last_cand_phys >= toc_start_idx:
-                    toc_end_idx = min(toc_end_idx, last_cand_phys)
-
-            if fallback_reason:
-                log(f"[目录兜底] {fallback_reason}")
-                log(f"[目录兜底] 将正文前全部页面 1-{body_start_physical - 1} 一次发送给视觉模型识别并整理")
-                (work_dir / "toc_fallback.json").write_text(
-                    json.dumps({"触发原因": fallback_reason, "正文首页": body_start_physical,
-                                "发送物理页码": list(range(1, body_start_physical)), "状态": "等待识别"},
-                               ensure_ascii=False, indent=2), encoding="utf-8",
-                )
-            else:
-                log(f"[目录] 大模型判定目录首页={toc_start_physical}")
-
-            toc_images: list[Path] = []
-            d = fitz.open(working_pdf)
-            try:
-                for pno in range(toc_start_idx, toc_end_idx + 1):
-                    ensure_not_stopped()
-                    p = work_dir / f"toc_{pno + 1:04d}.png"
-                    d.load_page(pno).get_pixmap(matrix=fitz.Matrix(FAST_OCR_SCALE, FAST_OCR_SCALE), alpha=False).save(p)
-                    toc_images.append(p)
-            finally:
-                d.close()
-            ensure_not_stopped()
-            page_densities = {
-                int(row["physical_page"]): int(row.get("edge_page_no_count") or 0)
-                for row in candidate_rows
-                if "physical_page" in row
-            }
-            reextracted_two_stage = False
-            if fallback_reason:
-                toc_reply, actual_toc_pages = recognize_front_matter_toc(toc_images, work_dir, call_llm)
-                toc_start_idx = actual_toc_pages[0] - 1
-                toc_end_idx = actual_toc_pages[-1] - 1
-                fallback_lines = [
-                    ln for ln in extract_toc_block(toc_reply).splitlines() if ln.strip()
-                ]
-                if len(actual_toc_pages) >= 4 and len(fallback_lines) < len(actual_toc_pages) * 12:
-                    page_to_img = {idx + 1: img for idx, img in enumerate(toc_images)}
-                    selected_toc_images = [
-                        page_to_img[p] for p in actual_toc_pages if p in page_to_img
-                    ]
-                    if len(selected_toc_images) == len(actual_toc_pages):
-                        log(
-                            f"[目录兜底] 检测到多页目录({len(actual_toc_pages)}页)单次仅提取 {len(fallback_lines)} 行，"
-                            "自动切换为两阶段分组并发提取完整详目"
-                        )
-                        toc_reply = self._recognize_toc_images(
-                            selected_toc_images,
-                            "",
-                            work_dir,
-                            call_llm,
-                            call_content_llm,
-                            page_densities=page_densities,
-                        )
-                        reextracted_two_stage = True
-                (work_dir / "toc_fallback.json").write_text(
-                    json.dumps(
-                        {
-                            "触发原因": fallback_reason,
-                            "正文首页": body_start_physical,
-                            "发送物理页码": list(range(1, body_start_physical)),
-                            "状态": "两阶段补全完成" if reextracted_two_stage else "识别完成",
-                            "实际目录物理页码": actual_toc_pages,
-                        },
-                        ensure_ascii=False,
-                        indent=2,
-                    ),
-                    encoding="utf-8",
-                )
-                if not reextracted_two_stage:
-                    log(f"[目录兜底] 实际目录页={actual_toc_pages}，直接使用视觉模型整理结果")
-            else:
-                actual_toc_pages = list(range(toc_start_idx + 1, toc_end_idx + 2))
-                log(f"[目录] pages={toc_start_idx + 1}-{toc_end_idx + 1}, images={len(toc_images)}")
-                toc_reply = self._recognize_toc_images(
-                    toc_images,
-                    "",
-                    work_dir,
-                    call_llm,
-                    call_content_llm,
-                    page_densities=page_densities,
-                )
-            ensure_not_stopped()
-            toc_text = extract_toc_block(toc_reply)
-            if not toc_text.strip():
-                raise RuntimeError("目录块为空")
-            toc_md = work_dir / "toc_clean.md"
-            toc_md.write_text(toc_text.strip() + "\n", encoding="utf-8")
-            toc_items = parse_toc_markdown(toc_md)
-            if not toc_items:
-                raise RuntimeError("无法解析目录Markdown")
-
-            page_map_path, body_start_physical, page_offset = page_map_future.result()
-            self.after(
-                0,
-                self.append_log,
-                f"[页码映射] page_map={page_map_path.name}, body_start={body_start_physical}, offset={page_offset}",
+            toc_reply = self._recognize_toc_images(
+                toc_images,
+                "",
+                work_dir,
+                call_llm,
+                call_content_llm,
             )
-        finally:
-            page_map_pool.shutdown(wait=True)
+            reextracted_two_stage = True
+            (work_dir / "toc_fallback.json").write_text(
+                json.dumps(
+                    {
+                        "触发原因": fallback_reason,
+                        "正文首页": body_start_physical,
+                        "发送物理页码": actual_toc_pages,
+                        "状态": "两阶段并发兜底完成",
+                        "实际目录物理页码": actual_toc_pages,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        else:
+            actual_toc_pages = list(range(toc_start_idx + 1, toc_end_idx + 2))
+            log(f"[目录] pages={toc_start_idx + 1}-{toc_end_idx + 1}, images={len(toc_images)}")
+            toc_reply = self._recognize_toc_images(
+                toc_images,
+                "",
+                work_dir,
+                call_llm,
+                call_content_llm,
+            )
+
+        ensure_not_stopped()
+        toc_text = extract_toc_block(toc_reply)
+        if not toc_text.strip():
+            raise RuntimeError("目录块为空")
+        toc_md = work_dir / "toc_clean.md"
+        toc_md.write_text(toc_text.strip() + "\n", encoding="utf-8")
+        toc_items = parse_toc_markdown(toc_md)
+        if not toc_items:
+            raise RuntimeError("无法解析目录Markdown")
+
+        candidate_physical_pages = actual_toc_pages
 
         tmp_out = out_pdf.with_suffix(out_pdf.suffix + ".tmp")
         if tmp_out.exists():
@@ -1237,12 +1104,15 @@ class App(tk.Tk):
     ) -> str:
         """按页密度均衡拆组并发识别目录，再按物理页顺序合并、整理。"""
         del toc_prompt
-        raw_workers = getattr(self, "_max_workers", 10)
-        workers = max(1, int(raw_workers)) if isinstance(raw_workers, int) else 10
+        raw_workers = getattr(self, "_max_workers", 16)
+        workers = max(1, int(raw_workers)) if isinstance(raw_workers, int) else 16
+        active_books = max(1, int(getattr(self, "_active_books", 1)))
+        global_concurrency = max(1, int(getattr(self, "_global_concurrency", 32)))
+        split_mode = "长图拼接自适应切分"
         self.after(
             0,
             self.append_log,
-            f"[两阶段目录识别] 共 {len(toc_images)} 页，按密度拆为最多 {workers} 个连续页码组并发请求",
+            f"[两阶段目录识别] 共 {len(toc_images)} 页（{split_mode}，并发书籍={active_books}，全局并发池={global_concurrency}）",
         )
         return recognize_two_stage(
             toc_images=toc_images,
@@ -1252,6 +1122,8 @@ class App(tk.Tk):
             max_workers=workers,
             max_attempts=3,
             page_densities=page_densities,
+            active_books=active_books,
+            global_concurrency=global_concurrency,
         )
 
     def _write_reports(
@@ -1468,8 +1340,9 @@ class _HeadlessApp(App):
         self.content_api_key_var = _SimpleVar(str(cfg.get("content_api_key", cfg.get("api_key", ""))))
         self.content_model_var = _SimpleVar(str(cfg.get("content_model", "qwen3.7-flash")))
         self._timeout = int(cfg.get("llm_timeout_sec", 900) or 900)
-        self._max_workers = int(cfg.get("max_workers", 10) or 10)
-        self._ocr_version = str(cfg.get("ocr_version", FAST_OCR_VERSION) or FAST_OCR_VERSION)
+        self._max_workers = int(cfg.get("max_workers", 16) or 16)
+        self._global_concurrency = int(cfg.get("global_concurrency", 32) or 32)
+        self._active_books = 1
         self.retain_intermediates_var = _SimpleVar(retain_intermediates)
         self.force_rebuild_toc_var = _SimpleVar(force_rebuild)
 
@@ -1523,12 +1396,11 @@ def _run_cli(args: argparse.Namespace) -> int:
         print(f"[提示] 未找到任何 PDF 文件: {input_path}")
         return 0
 
-    if args.ocr_version:
-        cfg["ocr_version"] = args.ocr_version
     retain = not args.no_keep_intermediates
     runner = _HeadlessApp(cfg, retain_intermediates=retain, force_rebuild=args.force)
     failed = 0
-    for idx, pdf in enumerate(pdfs, 1):
+
+    def _run_one_pdf(idx: int, pdf: Path) -> bool:
         rel_path = str(pdf.relative_to(base_dir))
         print(f"\n[{idx}/{len(pdfs)}] 处理: {pdf.name}", flush=True)
         try:
@@ -1537,7 +1409,7 @@ def _run_cli(args: argparse.Namespace) -> int:
             needs_proc = args.force or toc_count == 0 or (numeric_toc_count >= 20 and numeric_toc_count / max(1, toc_count) >= 0.8)
             if not needs_proc:
                 print(f"[跳过] {pdf.name}: 已有正常目录（{toc_count} 条），如需重做请加 --force", flush=True)
-                continue
+                return True
 
             out_pdf = output_pdf_path(out_root, rel_path)
             out_pdf.parent.mkdir(parents=True, exist_ok=True)
@@ -1550,9 +1422,22 @@ def _run_cli(args: argparse.Namespace) -> int:
             if not retain:
                 shutil.rmtree(work_dir, ignore_errors=True)
             print(f"[成功] {pdf.name} -> {out_pdf} ({result}, {elapsed:.1f}s)", flush=True)
+            return True
         except Exception as exc:
-            failed += 1
             print(f"[失败] {pdf.name}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            return False
+
+    if len(pdfs) >= 2:
+        book_workers = min(len(pdfs), 4)
+        runner._active_books = book_workers
+        with ThreadPoolExecutor(max_workers=book_workers, thread_name_prefix="book-cloud") as book_pool:
+            results = list(book_pool.map(lambda pair: _run_one_pdf(pair[0], pair[1]), enumerate(pdfs, 1)))
+        failed = sum(1 for ok in results if not ok)
+    else:
+        runner._active_books = 1
+        for idx, pdf in enumerate(pdfs, 1):
+            if not _run_one_pdf(idx, pdf):
+                failed += 1
 
     return 1 if failed else 0
 
@@ -1568,12 +1453,6 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--config", "-c", help="llm.json 配置文件路径（默认读取当前目录或包目录的 llm.json）")
     parser.add_argument("--force", action="store_true", help="强制清除已有目录并重新识别")
     parser.add_argument("--no-keep-intermediates", action="store_true", help="处理完成后不保留 .work_* 中间件目录")
-    parser.add_argument(
-        "--ocr-version",
-        choices=("PP-OCRv4", "PP-OCRv5_mobile", "PP-OCRv5_server"),
-        default=None,
-        help="前端 OCR 模型版本：PP-OCRv4（默认）、PP-OCRv5_mobile 或 PP-OCRv5_server",
-    )
     args = parser.parse_args(argv)
 
     if args.input:

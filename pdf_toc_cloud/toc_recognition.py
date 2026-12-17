@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 import time
 
+from pdf_toc_cloud.cloud_locator import smart_split_toc_image, stitch_and_split_toc_images
+
 
 PAGE_BLOCK_START = "<TOC_PAGE>"
 PAGE_BLOCK_END = "</TOC_PAGE>"
@@ -463,6 +465,24 @@ def extract_final_toc(raw: str) -> str:
     return match.group(1).strip() if match else ""
 
 
+_SLICE_STEM_RE = re.compile(r"_(\d+)_p(\d+)$")
+_PAGE_STEM_RE = re.compile(r"_(\d+)$")
+
+
+def _image_sort_key(path: Path) -> tuple[int, int]:
+    m = _SLICE_STEM_RE.search(path.stem)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    m2 = _PAGE_STEM_RE.search(path.stem)
+    if m2:
+        return int(m2.group(1)), 0
+    return 0, 0
+
+
+def _image_page_num(path: Path) -> int:
+    return _image_sort_key(path)[0]
+
+
 def _build_density_balanced_groups(
     ordered_images: list[Path],
     *,
@@ -487,7 +507,7 @@ def _build_density_balanced_groups(
 
     # Dynamic programming partition (Painter's Partition Problem) to minimize max group weight
     weights = [
-        max(6, int(page_densities.get(int(img.stem.rsplit("_", 1)[-1]), 20)))
+        max(6, int(page_densities.get(_image_page_num(img), 20)))
         for img in ordered_images
     ]
     prefix = [0]
@@ -522,34 +542,38 @@ def recognize_two_stage(
     call_llm: Callable[[str, str, list[Path]], str],
     call_content_llm: Callable[[str, str, list[Path]], str],
     *,
-    max_workers: int = 10,
+    max_workers: int = 16,
     max_attempts: int = 3,
     page_densities: dict[int, int] | None = None,
+    active_books: int = 1,
+    global_concurrency: int = 32,
 ) -> str:
     result_dir = work_dir / "toc_page_results"
     result_dir.mkdir(parents=True, exist_ok=True)
 
-    ordered_images = sorted(toc_images, key=lambda path: int(path.stem.rsplit("_", 1)[-1]))
+    ordered_images = sorted(toc_images, key=_image_sort_key)
     if not ordered_images:
         raise RuntimeError("没有可识别的目录图片")
-    image_groups = _build_density_balanced_groups(
-        ordered_images,
-        max_workers=max_workers,
-        page_densities=page_densities,
-    )
-    group_count = len(image_groups)
 
-    def recognize_group(image_group: list[Path]) -> tuple[int, int, str]:
-        first_page = int(image_group[0].stem.rsplit("_", 1)[-1])
-        last_page = int(image_group[-1].stem.rsplit("_", 1)[-1])
+    per_book_budget = max(8, max(1, global_concurrency) // max(1, active_books))
+    target_slices = min(max(1, global_concurrency), max(len(ordered_images), per_book_budget))
+    slice_specs = stitch_and_split_toc_images(
+        ordered_images,
+        work_dir / "toc_slices",
+        target_slices=target_slices,
+    )
+    if not slice_specs:
+        raise RuntimeError("目录长图切片结果为空")
+
+    def recognize_slice(slice_idx: int, slice_path: Path, first_page: int, last_page: int) -> tuple[int, int, int, str]:
         last_error: Exception | None = None
         raw = ""
         for attempt in range(1, max(1, max_attempts) + 1):
             try:
                 raw = call_llm(
-                    f"目录连续页识别-物理页{first_page}-{last_page}-尝试{attempt}",
+                    f"目录切片识别-物理页{first_page}-{last_page}-片{slice_idx}-尝试{attempt}",
                     GROUP_TOC_PROMPT,
-                    image_group,
+                    [slice_path],
                 )
                 break
             except Exception as exc:
@@ -558,22 +582,28 @@ def recognize_two_stage(
                     time.sleep(min(2 ** (attempt - 1), 4))
         else:
             raise RuntimeError(
-                f"物理页 {first_page}-{last_page} 连续识别失败 {max_attempts} 次"
+                f"物理页 {first_page}-{last_page} 切片 {slice_idx} 连续识别失败 {max_attempts} 次"
             ) from last_error
         cleaned = extract_page_block(raw)
         if not cleaned:
-            raise RuntimeError(f"物理页 {first_page}-{last_page} 的目录识别结果为空")
-        result_path = result_dir / f"physical_{first_page:04d}-{last_page:04d}.md"
+            return slice_idx, first_page, last_page, ""
+        result_path = result_dir / f"physical_{first_page:04d}-{last_page:04d}_s{slice_idx:03d}.md"
         result_path.write_text(cleaned + "\n", encoding="utf-8")
-        return first_page, last_page, cleaned
+        return slice_idx, first_page, last_page, cleaned
 
-    ordered_results: list[tuple[int, int, str]] = []
-    with ThreadPoolExecutor(max_workers=group_count, thread_name_prefix="toc-group") as pool:
-        futures = {pool.submit(recognize_group, image_group): image_group for image_group in image_groups}
+    raw_results: list[tuple[int, int, int, str]] = []
+    with ThreadPoolExecutor(max_workers=len(slice_specs), thread_name_prefix="toc-slice") as pool:
+        futures = {
+            pool.submit(recognize_slice, idx, slice_path, fp, lp): idx
+            for idx, (slice_path, fp, lp) in enumerate(slice_specs, 1)
+        }
         for future in as_completed(futures):
-            ordered_results.append(future.result())
+            raw_results.append(future.result())
 
-    ordered_results.sort(key=lambda item: item[0])
+    raw_results.sort(key=lambda item: item[0])
+    ordered_results = [(fp, lp, txt) for _idx, fp, lp, txt in raw_results if txt.strip()]
+    if not ordered_results:
+        raise RuntimeError("所有目录页的识别结果均为空")
     merged = "\n\n".join(
         f"--- 物理页 {first_page}-{last_page} ---\n{text}"
         for first_page, last_page, text in ordered_results

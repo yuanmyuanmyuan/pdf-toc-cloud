@@ -1,8 +1,3 @@
-# Core PDF & HTTP
 PyMuPDF>=1.24.0
+Pillow>=10.0.0
 requests>=2.31.0
-numpy>=1.24.0
-
-# OCR (install paddlepaddle-gpu separately if using NVIDIA CUDA)
-paddleocr>=2.7.0
-# paddlepaddle>=2.6.0
