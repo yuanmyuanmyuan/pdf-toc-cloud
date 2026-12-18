@@ -36,8 +36,15 @@ from pdf_toc_cloud.llm_client import (
     chat_with_images,
     extract_toc_block,
 )
+from pdf_toc_cloud.pdf_normalizer import (
+    TARGET_TOC_LONG_SIDE,
+    check_pdf_safety,
+    detect_2up_spread_pdf,
+    detect_vertical_text_pdf,
+    normalized_scale,
+)
 from pdf_toc_cloud.toc_apply import apply_toc, parse_toc_markdown
-from pdf_toc_cloud.toc_recognition import recognize_front_matter_toc, recognize_two_stage
+from pdf_toc_cloud.toc_recognition import fold_brief_toc_if_present, recognize_front_matter_toc, recognize_two_stage
 
 CLOUD_RENDER_SCALE = 1.3
 
@@ -199,8 +206,11 @@ def _safe_dir_name(stem: str) -> str:
 
 
 def output_pdf_path(out_root: Path, relative_pdf: str) -> Path:
-    relative_path = Path(relative_pdf)
-    return out_root / _safe_dir_name(relative_path.stem) / relative_path.name
+    return out_root / Path(relative_pdf).name
+
+
+def book_work_dir(out_root: Path, relative_pdf: str) -> Path:
+    return out_root / "附件" / _safe_dir_name(Path(relative_pdf).stem)
 
 
 def _save_watermarked_candidate_png(
@@ -629,7 +639,7 @@ class App(tk.Tk):
                 for index, (pdf, rel_path, page_count, toc_count, numeric_toc_count, threshold, reason) in enumerate(pending, 1):
                     out_pdf = output_pdf_path(out_root, rel_path)
                     out_pdf.parent.mkdir(parents=True, exist_ok=True)
-                    work_dir = out_pdf.parent / f".work_{_safe_dir_name(out_pdf.stem)}"
+                    work_dir = book_work_dir(out_root, rel_path)
                     work_dir.mkdir(parents=True, exist_ok=True)
                     prepared_pending.append(
                         (index, pdf, rel_path, page_count, toc_count, numeric_toc_count, threshold, reason, out_pdf, work_dir)
@@ -693,6 +703,16 @@ class App(tk.Tk):
                                     out_pdf.unlink()
                                 except Exception:
                                     pass
+                            if pdf.exists() and pdf.resolve() != out_pdf.resolve():
+                                try:
+                                    shutil.copy2(pdf, out_pdf)
+                                except Exception:
+                                    pass
+                            if work_dir.exists():
+                                try:
+                                    (work_dir / "error.txt").write_text(f"{type(exc).__name__}: {exc}\n", encoding="utf-8")
+                                except Exception:
+                                    pass
                             retained_work_dir = str(work_dir) if work_dir.exists() else None
                             if retained_work_dir and not self.retain_intermediates_var.get():
                                 shutil.rmtree(work_dir, ignore_errors=True)
@@ -720,7 +740,7 @@ class App(tk.Tk):
                 elapsed_text = format_elapsed(elapsed_seconds)
                 report_jobs = [job for job in jobs if job.status != "skipped"]
                 for job in report_jobs:
-                    pdf_output_dir = output_pdf_path(out_root, job.relative).parent
+                    pdf_output_dir = book_work_dir(out_root, job.relative)
                     pdf_output_dir.mkdir(parents=True, exist_ok=True)
                     self._write_reports(
                         pdf_output_dir / "process_report.txt",
@@ -1019,6 +1039,15 @@ class App(tk.Tk):
         finally:
             doc.close()
 
+        ok_safe, safe_reason, _ = check_pdf_safety(working_pdf)
+        if not ok_safe:
+            raise RuntimeError(f"安全保险拦截: {safe_reason}")
+        if detect_vertical_text_pdf(working_pdf):
+            raise RuntimeError("入口预检拦截: 暂不支持竖排排版书籍")
+        if detect_2up_spread_pdf(working_pdf):
+            raise RuntimeError("入口预检拦截: 暂不支持双排宽页扫描书籍")
+        log("[版式画像] 横排单页正常顺序")
+
         if total_pages < 7:
             raise RuntimeError("PDF页数过少，无法按M-3/M/M+3建立中间页锚点")
 
@@ -1062,7 +1091,9 @@ class App(tk.Tk):
             for pno in range(toc_start_idx, toc_end_idx + 1):
                 ensure_not_stopped()
                 p = work_dir / f"toc_{pno + 1:04d}.jpg"
-                pix = d.load_page(pno).get_pixmap(matrix=fitz.Matrix(CLOUD_RENDER_SCALE, CLOUD_RENDER_SCALE), alpha=False)
+                pg = d.load_page(pno)
+                eff_scale = normalized_scale(pg, TARGET_TOC_LONG_SIDE)
+                pix = pg.get_pixmap(matrix=fitz.Matrix(eff_scale, eff_scale), alpha=False)
                 if pix.n > 3:
                     pix = fitz.Pixmap(fitz.csRGB, pix)
                 pix.save(p, jpg_quality=85)
@@ -1126,7 +1157,7 @@ class App(tk.Tk):
             raise RuntimeError("目录块为空")
         toc_md = work_dir / "toc_clean.md"
         toc_md.write_text(toc_text.strip() + "\n", encoding="utf-8")
-        toc_items = parse_toc_markdown(toc_md)
+        toc_items = fold_brief_toc_if_present(parse_toc_markdown(toc_md))
         if not toc_items:
             raise RuntimeError("无法解析目录Markdown")
 
@@ -1146,7 +1177,7 @@ class App(tk.Tk):
             tmp_out.replace(out_pdf)
             review_summary = work_dir / "toc_review_summary.md"
             if review_summary.exists():
-                shutil.copy2(review_summary, out_pdf.with_suffix(out_pdf.suffix + ".toc_summary.md"))
+                shutil.copy2(review_summary, work_dir / "toc_summary.md")
         except Exception:
             if tmp_out.exists():
                 try:
@@ -1341,8 +1372,11 @@ class App(tk.Tk):
             manifest_dir = Path(str(manifest_dir_value))
             recorded_output = Path(str(job["output"])) if job.get("output") else None
             canonical_output = manifest_dir / src.name
+            root_output = out_root / src.name
             if recorded_output is not None and recorded_output.exists():
                 out = recorded_output
+            elif root_output.exists():
+                out = root_output
             elif canonical_output.exists():
                 out = canonical_output
             else:
@@ -1495,7 +1529,7 @@ def _run_cli(args: argparse.Namespace) -> int:
                 continue
             out_pdf = output_pdf_path(out_root, rel_path)
             out_pdf.parent.mkdir(parents=True, exist_ok=True)
-            work_dir = out_pdf.parent / f".work_{_safe_dir_name(out_pdf.stem)}"
+            work_dir = book_work_dir(out_root, rel_path)
             work_dir.mkdir(parents=True, exist_ok=True)
             prepared_cli.append((idx, pdf, out_pdf, work_dir, page_count))
         except Exception as exc:
@@ -1524,6 +1558,21 @@ def _run_cli(args: argparse.Namespace) -> int:
                     shutil.rmtree(work_dir, ignore_errors=True)
                 print(f"[成功] {pdf.name} -> {out_pdf} ({result}, {elapsed:.1f}s)", flush=True)
             except Exception as exc:
+                if out_pdf.exists():
+                    try:
+                        out_pdf.unlink()
+                    except Exception:
+                        pass
+                if pdf.exists() and pdf.resolve() != out_pdf.resolve():
+                    try:
+                        shutil.copy2(pdf, out_pdf)
+                    except Exception:
+                        pass
+                if work_dir.exists():
+                    try:
+                        (work_dir / "error.txt").write_text(f"{type(exc).__name__}: {exc}\n", encoding="utf-8")
+                    except Exception:
+                        pass
                 print(f"[失败] {pdf.name}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
                 failed += 1
 

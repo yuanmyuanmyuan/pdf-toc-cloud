@@ -17,6 +17,7 @@ from pdf_toc_cloud.llm_client import (
     extract_mid_page_anchor_map,
     infer_mid_printed_page,
 )
+from pdf_toc_cloud.pdf_normalizer import normalized_scale
 
 GRID_TOC_RANGE_PROMPT = """你将收到若干张拼图（图1、图2……），每张拼图按从左到右、从上到下的顺序排列了同一本 PDF 正文之前的页面缩略图。
 每张缩略图顶部都有高对比度的红底白字横幅“P = <物理页码>”，标明该页真实的 PDF 物理页码。
@@ -104,6 +105,27 @@ def render_page_grid_sheets(
     return sheets
 
 
+def _parse_four_anchor_pages(raw: str) -> dict[str, int | None]:
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", (raw or "").strip(), flags=re.I | re.S).strip()
+    m = re.search(r"\{[\s\S]*\}", cleaned)
+    if m:
+        try:
+            data = json.loads(m.group(0))
+            if isinstance(data, dict):
+                out: dict[str, int | None] = {}
+                for k in ("P1", "P2", "P3", "P4"):
+                    v = data.get(k)
+                    out[k] = int(v) if isinstance(v, (int, float)) or (isinstance(v, str) and v.strip().isdigit()) else None
+                return out
+        except Exception:
+            pass
+    out = {}
+    for k in ("P1", "P2", "P3", "P4"):
+        mk = re.search(fr"\b{k}\b\s*[:：=]\s*(\d+|null|none)", cleaned, re.I)
+        out[k] = int(mk.group(1)) if mk and mk.group(1).isdigit() else None
+    return out
+
+
 def build_cloud_page_map(
     pdf_path: Path,
     total_pages: int,
@@ -112,32 +134,99 @@ def build_cloud_page_map(
     *,
     logger: Callable[[str], None] | None = None,
 ) -> tuple[Path, int, int]:
-    """Infer body offset & page_map.json using only 3 middle-page JPEG snapshots via VLM."""
+    """Infer body offset & check multivolume/reverse-order safety gates using 1 VLM call."""
     out_dir.mkdir(parents=True, exist_ok=True)
     mid_physical = max(4, min(total_pages - 3, total_pages // 2))
-    anchor_images: list[Path] = []
-    doc = fitz.open(pdf_path)
-    try:
-        for phys in (mid_physical - 3, mid_physical, mid_physical + 3):
-            p = out_dir / f"mid_anchor_{phys:04d}.jpg"
-            pix = doc.load_page(phys - 1).get_pixmap(matrix=fitz.Matrix(1.6, 1.6), alpha=False)
-            if pix.n > 3:
-                pix = fitz.Pixmap(fitz.csRGB, pix)
-            pix.save(p, jpg_quality=85)
-            anchor_images.append(p)
-    finally:
-        doc.close()
 
-    anchor_reply = call_llm("中间页页码锚点识别", DEFAULT_MID_PAGE_ANCHOR_PROMPT, anchor_images)
-    anchor_map = extract_mid_page_anchor_map(anchor_reply)
-    mid_printed = infer_mid_printed_page(anchor_map)
-    offset = mid_physical - mid_printed
+    if total_pages >= 20:
+        p1 = max(2, int(total_pages * 0.25))
+        p2 = max(p1 + 2, mid_physical)
+        p3 = min(total_pages - 2, p2 + 3)
+        p4 = min(total_pages - 1, max(p3 + 2, int(total_pages * 0.75)))
+        probe_pages = [p1, p2, p3, p4]
+        anchor_images: list[Path] = []
+        doc = fitz.open(pdf_path)
+        try:
+            for phys in probe_pages:
+                p = out_dir / f"anchor_{phys:04d}.jpg"
+                pg = doc.load_page(phys - 1)
+                sc = normalized_scale(pg, 1400.0)
+                pix = pg.get_pixmap(matrix=fitz.Matrix(sc, sc), alpha=False)
+                if pix.n > 3:
+                    pix = fitz.Pixmap(fitz.csRGB, pix)
+                pix.save(p, jpg_quality=85)
+                anchor_images.append(p)
+        finally:
+            doc.close()
+
+        prompt = (
+            "按图片顺序共有 4 页扫描书页（依次对应 P1, P2, P3, P4）。\n"
+            "请只读取每页边缘（页眉或页脚）印刷的阿拉伯页码整数；若某页确实没有印刷页码，返回 null。\n"
+            '严格只输出一个 JSON 对象，例如：{"P1": 42, "P2": 108, "P3": 111, "P4": 195}'
+        )
+        reply = call_llm("全书前后锚点与安全检测", prompt, anchor_images)
+        parsed = _parse_four_anchor_pages(reply)
+        v1, v2, v3, v4 = parsed.get("P1"), parsed.get("P2"), parsed.get("P3"), parsed.get("P4")
+
+        if v1 is not None and v4 is not None and v4 < v1 and v2 is not None and v3 is not None and v3 < v2:
+            raise RuntimeError("入口预检拦截: 检测到页码倒序，暂不支持倒序排版书籍")
+
+        if v1 is not None and v4 is not None:
+            off1 = p1 - v1
+            off4 = p4 - v4
+            if v4 <= v1 or abs(off4 - off1) >= 20:
+                raise RuntimeError(
+                    f"入口预检拦截: 检测到疑似多册合订本 (前段offset={off1}, 后段offset={off4})，cloud 版暂不支持多册，请改用 pdf-toc-ultra"
+                )
+
+        valid_pairs = [(p, v) for p, v in zip(probe_pages, (v1, v2, v3, v4)) if v is not None]
+        if not valid_pairs:
+            raise RuntimeError("入口预检拦截: 未能从全书前后锚点页识别出有效印刷页码")
+
+        offsets = [p - v for p, v in valid_pairs]
+        if len(offsets) >= 2 and (max(offsets) - min(offsets)) >= 20:
+            raise RuntimeError(
+                f"入口预检拦截: 检测到疑似多册合订本或大段缺页 (offsets={offsets})，cloud 版暂不支持多册，请改用 pdf-toc-ultra"
+            )
+
+        if v2 is not None and v3 is not None and (v3 - v2) == (p3 - p2):
+            offset = p2 - v2
+            mid_printed = v2
+            mid_physical = p2
+        else:
+            sorted_offs = sorted(offsets)
+            offset = sorted_offs[len(sorted_offs) // 2]
+            mid_physical = p2
+            mid_printed = mid_physical - offset
+    else:
+        anchor_images = []
+        doc = fitz.open(pdf_path)
+        try:
+            for phys in (mid_physical - 3, mid_physical, mid_physical + 3):
+                p = out_dir / f"mid_anchor_{phys:04d}.jpg"
+                pg = doc.load_page(phys - 1)
+                sc = normalized_scale(pg, 1400.0)
+                pix = pg.get_pixmap(matrix=fitz.Matrix(sc, sc), alpha=False)
+                if pix.n > 3:
+                    pix = fitz.Pixmap(fitz.csRGB, pix)
+                pix.save(p, jpg_quality=85)
+                anchor_images.append(p)
+        finally:
+            doc.close()
+
+        anchor_reply = call_llm("中间页页码锚点识别", DEFAULT_MID_PAGE_ANCHOR_PROMPT, anchor_images)
+        anchor_map = extract_mid_page_anchor_map(anchor_reply)
+        mid_printed = infer_mid_printed_page(anchor_map)
+        offset = mid_physical - mid_printed
+
     if mid_printed > mid_physical:
         body_start = min(total_pages, max(2, min(40, total_pages // 5)))
         if logger:
             logger(f"[正文] 检测到续卷(offset={offset})，使用前段扫描上界={body_start}")
     else:
         body_start = max(1, min(total_pages, mid_physical - mid_printed + 1))
+        if body_start > 60:
+            raise RuntimeError(f"入口预检拦截: 正文首页异常靠后 (body_start={body_start} > 60)，疑似多册或非标准单册，已中止")
 
     page_map: dict[str, Any] = {
         "mode": "cloud_mid_anchor",
