@@ -25,43 +25,16 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from pdf_toc_cloud.attachments import (
-    clear_pdf_toc_in_place,
     clean_target_attachments_in_place,
     pdf_page_count,
     toc_item_stats,
 )
-from pdf_toc_cloud.cloud_locator import build_cloud_page_map, locate_toc_range_via_grid
 from pdf_toc_cloud.llm_client import (
     append_llm_trace,
     chat_with_images,
-    extract_toc_block,
 )
-from pdf_toc_cloud.pdf_normalizer import (
-    TARGET_TOC_LONG_SIDE,
-    check_pdf_safety,
-    detect_2up_spread_pdf,
-    detect_vertical_text_pdf,
-    normalized_scale,
-)
-from pdf_toc_cloud.toc_apply import apply_toc, parse_toc_markdown
-from pdf_toc_cloud.toc_recognition import fold_brief_toc_if_present, recognize_front_matter_toc, recognize_two_stage
-
-CLOUD_RENDER_SCALE = 1.3
-
-
-@dataclass
-class PdfJobResult:
-    source: str
-    output: str | None
-    relative: str
-    status: str
-    page_count: int
-    toc_count: int
-    toc_threshold: int
-    attachments_removed: int
-    needs_process: bool
-    error: str | None = None
-    work_dir: str | None = None
+from pdf_toc_cloud.models import PdfJobResult
+from pdf_toc_cloud.scheduler import run_batch
 
 
 def ensure_utf8_runtime() -> None:
@@ -524,6 +497,74 @@ class App(tk.Tk):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _make_llm_callers(self, work_dir: Path):
+        trace_path = work_dir / "llm_trace.md"
+
+        def _invoke(api_base: str, api_key: str, model: str, stage: str, prompt: str, image_paths: list[Path]) -> str:
+            append_llm_trace(
+                trace_path=trace_path,
+                stage=stage,
+                api_base=api_base,
+                model=model,
+                prompt=prompt,
+                reply="请求已发送，等待服务端返回。",
+                image_paths=image_paths,
+                event="请求",
+            )
+            try:
+                reply = chat_with_images(
+                    api_base=api_base,
+                    api_key=api_key,
+                    model=model,
+                    prompt=prompt,
+                    image_paths=image_paths,
+                    timeout_sec=self._llm_timeout_sec(),
+                    enable_thinking=False,
+                )
+            except Exception as exc:
+                append_llm_trace(
+                    trace_path=trace_path,
+                    stage=stage,
+                    api_base=api_base,
+                    model=model,
+                    prompt=prompt,
+                    reply=f"{type(exc).__name__}: {exc}",
+                    image_paths=image_paths,
+                    event="异常",
+                )
+                raise
+            append_llm_trace(
+                trace_path=trace_path,
+                stage=stage,
+                api_base=api_base,
+                model=model,
+                prompt=prompt,
+                reply=reply,
+                image_paths=image_paths,
+                event="响应",
+            )
+            return reply
+
+        def call_llm(stage: str, prompt: str, image_paths: list[Path]) -> str:
+            return _invoke(
+                str(self.api_base_var.get()).strip(),
+                str(self.api_key_var.get()).strip(),
+                str(self.model_var.get()).strip(),
+                stage,
+                prompt,
+                image_paths,
+            )
+
+        def call_content_llm(stage: str, prompt: str, image_paths: list[Path]) -> str:
+            api_base = str(self.content_api_base_var.get()).strip()
+            api_key = str(self.content_api_key_var.get()).strip()
+            model = str(self.content_model_var.get()).strip()
+            if not api_base or not api_key or not model:
+                raise RuntimeError("请完整填写二阶段API地址、API密钥和模型")
+            return _invoke(api_base, api_key, model, stage, prompt, image_paths)
+
+        return call_llm, call_content_llm
+
     def start_processing(self) -> None:
         out_root = Path(self.out_dir_var.get().strip()) if self.out_dir_var.get().strip() else None
         if out_root is None:
@@ -561,180 +602,30 @@ class App(tk.Tk):
         self.append_log(f"[开始] 文件数={len(pdfs)}，强制重新处理={bool_zh(force_reprocess)}")
 
         def worker() -> None:
-            jobs: list[PdfJobResult] = []
             started_at = time.perf_counter()
-
             try:
                 out_root.mkdir(parents=True, exist_ok=True)
-                pending: list[tuple[Path, str, int, int, int, int, str]] = []
-                self.after(0, self.status_var.set, "正在判断需要处理的PDF...")
-                self.after(0, self.append_log, f"[预判开始] 正在检查 {len(pdfs)} 个PDF")
-                for index, pdf in enumerate(pdfs, 1):
-                    if self.stop_event.is_set():
-                        raise RuntimeError("用户请求停止")
+                targets = []
+                for pdf in pdfs:
                     rel_path = pdf.name if not batch_mode or input_dir is None else str(pdf.relative_to(input_dir))
-                    try:
-                        page_count = pdf_page_count(pdf)
-                        toc_count, numeric_toc_count = toc_item_stats(pdf)
-                        needs_process, reason, threshold = should_process_toc(
-                            page_count, toc_count, numeric_toc_count
-                        )
-                        if force_reprocess:
-                            needs_process = True
-                            reason = "forced"
-                        if needs_process:
-                            pending.append((pdf, rel_path, page_count, toc_count, numeric_toc_count, threshold, reason))
-                        else:
-                            jobs.append(
-                                PdfJobResult(
-                                    source=str(pdf),
-                                    output=None,
-                                    relative=rel_path,
-                                    status="skipped",
-                                    page_count=page_count,
-                                    toc_count=toc_count,
-                                    toc_threshold=threshold,
-                                    attachments_removed=0,
-                                    needs_process=False,
-                                )
-                            )
-                    except Exception as exc:
-                        jobs.append(
-                            PdfJobResult(
-                                source=str(pdf),
-                                output=None,
-                                relative=rel_path,
-                                status="failed",
-                                page_count=0,
-                                toc_count=0,
-                                toc_threshold=0,
-                                attachments_removed=0,
-                                needs_process=False,
-                                error=f"预判失败: {exc}",
-                            )
-                        )
-                        self.after(0, self.append_log, f"[预判错误] ({index}/{len(pdfs)}) {pdf}: {exc}")
+                    targets.append((pdf, rel_path, output_pdf_path(out_root, rel_path), book_work_dir(out_root, rel_path)))
 
-                self.after(
-                    0,
-                    self.append_log,
-                    f"[预判完成] PDF总数={len(pdfs)}，需要处理={len(pending)}，跳过={sum(1 for j in jobs if j.status == 'skipped')}，预判失败={sum(1 for j in jobs if j.status == 'failed')}",
+                jobs = run_batch(
+                    targets,
+                    call_llm_factory=lambda wd: self._make_llm_callers(wd)[0],
+                    call_content_llm_factory=lambda wd: self._make_llm_callers(wd)[1],
+                    force=force_reprocess,
+                    toc_range_mode=str(getattr(self, "_toc_range_mode", "auto") or "auto"),
+                    retain_intermediates=bool(self.retain_intermediates_var.get()),
+                    max_workers=max(1, int(getattr(self, "_global_concurrency", 32) or 32)),
+                    clean_attachments=True,
+                    logger=lambda msg: self.after(0, self.append_log, msg),
+                    should_stop=self.stop_event.is_set,
+                    on_book_start=lambda idx, total, pdf: self.after(0, self.append_log, f"[开始处理] ({idx}/{total}) {pdf}"),
+                    on_book_skip=lambda _i, _t, pdf, spec: self.after(0, self.append_log, f"[跳过] {pdf.name}: {spec.reason}"),
+                    on_book_done=lambda _i, _t, pdf, _out, summary, sec: self.after(0, self.append_log, f"[完成] {pdf.name} -> {summary} ({sec:.1f}s)"),
+                    on_book_fail=lambda _i, _t, pdf, exc: self.after(0, self.append_log, f"[错误] {pdf.name}: {exc}"),
                 )
-                if pending:
-                    self.after(0, self.append_log, "[需要处理的PDF]")
-                    for list_index, (pdf, _rel, pages, toc_count, numeric_toc_count, threshold, reason) in enumerate(pending, 1):
-                        self.after(
-                            0,
-                            self.append_log,
-                            f"  {list_index}. {pdf}（页数={pages}，目录条目={toc_count}，纯数字条目={numeric_toc_count}/{threshold}，原因={reason_zh(reason)}）",
-                        )
-                else:
-                    self.after(0, self.append_log, "[需要处理的PDF] 无")
-                self.after(0, self.status_var.set, f"开始处理 {len(pending)} 个PDF...")
-
-                self._active_books = 1
-                prepared_pending: list[
-                    tuple[int, Path, str, int, int, int, int, str, Path, Path]
-                ] = []
-                for index, (pdf, rel_path, page_count, toc_count, numeric_toc_count, threshold, reason) in enumerate(pending, 1):
-                    out_pdf = output_pdf_path(out_root, rel_path)
-                    out_pdf.parent.mkdir(parents=True, exist_ok=True)
-                    work_dir = book_work_dir(out_root, rel_path)
-                    work_dir.mkdir(parents=True, exist_ok=True)
-                    prepared_pending.append(
-                        (index, pdf, rel_path, page_count, toc_count, numeric_toc_count, threshold, reason, out_pdf, work_dir)
-                    )
-
-                with ThreadPoolExecutor(max_workers=1, thread_name_prefix="lineA-pagemap") as page_map_pool:
-                    pm_futures = {
-                        index: page_map_pool.submit(self._run_page_map_for_pdf, pdf, work_dir, page_count)
-                        for index, pdf, _rel, page_count, _tc, _ntc, _th, _rsn, _out_pdf, work_dir in prepared_pending
-                    }
-                    for index, pdf, rel_path, page_count, toc_count, numeric_toc_count, threshold, reason, out_pdf, work_dir in prepared_pending:
-                        if self.stop_event.is_set():
-                            raise RuntimeError("用户请求停止")
-                        self.after(0, self.append_log, f"[开始处理] ({index}/{len(pending)}) {pdf}")
-                        attachments_removed = 0
-                        try:
-                            attachments_removed = clean_target_attachments_in_place(pdf)
-                            if attachments_removed:
-                                self.after(0, self.append_log, f"[附件清理] {pdf.name}: removed={attachments_removed}")
-                            else:
-                                self.after(0, self.append_log, f"[附件清理] {pdf.name}: none")
-
-                            self.after(
-                                0,
-                                self.append_log,
-                                f"[目录判断] {pdf.name}: 目录条目={toc_count}，纯数字条目={numeric_toc_count}/{threshold}，原因={reason_zh(reason)}，需要处理=是",
-                            )
-
-                            result = self._process_pdf(
-                                pdf,
-                                out_pdf,
-                                work_dir,
-                                page_count,
-                                threshold,
-                                page_map_future=pm_futures[index],
-                            )
-                            retained_work_dir: str | None = None
-                            if self.retain_intermediates_var.get():
-                                retained_work_dir = str(work_dir)
-                                self.after(0, self.append_log, f"[中间件保留] {retained_work_dir}")
-                            else:
-                                shutil.rmtree(work_dir, ignore_errors=True)
-                            jobs.append(
-                                PdfJobResult(
-                                    source=str(pdf),
-                                    output=str(out_pdf),
-                                    relative=rel_path,
-                                    status="processed",
-                                    page_count=page_count,
-                                    toc_count=toc_count,
-                                    toc_threshold=threshold,
-                                    attachments_removed=attachments_removed,
-                                    needs_process=True,
-                                    work_dir=retained_work_dir,
-                                )
-                            )
-                            self.after(0, self.append_log, f"[完成] {pdf.name} -> {result}")
-                        except Exception as exc:
-                            if out_pdf.exists():
-                                try:
-                                    out_pdf.unlink()
-                                except Exception:
-                                    pass
-                            if pdf.exists() and pdf.resolve() != out_pdf.resolve():
-                                try:
-                                    shutil.copy2(pdf, out_pdf)
-                                except Exception:
-                                    pass
-                            if work_dir.exists():
-                                try:
-                                    (work_dir / "error.txt").write_text(f"{type(exc).__name__}: {exc}\n", encoding="utf-8")
-                                except Exception:
-                                    pass
-                            retained_work_dir = str(work_dir) if work_dir.exists() else None
-                            if retained_work_dir and not self.retain_intermediates_var.get():
-                                shutil.rmtree(work_dir, ignore_errors=True)
-                                retained_work_dir = None
-                            jobs.append(
-                                PdfJobResult(
-                                    source=str(pdf),
-                                    output=None,
-                                    relative=rel_path,
-                                    status="failed",
-                                    page_count=page_count,
-                                    toc_count=toc_count,
-                                    toc_threshold=threshold,
-                                    attachments_removed=attachments_removed,
-                                    needs_process=True,
-                                    error=str(exc),
-                                    work_dir=retained_work_dir,
-                                )
-                            )
-                            self.after(0, self.append_log, f"[错误] {pdf.name}: {exc}")
-                            if retained_work_dir:
-                                self.after(0, self.append_log, f"[中间件保留] {retained_work_dir}")
 
                 elapsed_seconds = time.perf_counter() - started_at
                 elapsed_text = format_elapsed(elapsed_seconds)
@@ -854,390 +745,6 @@ class App(tk.Tk):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _run_page_map_for_pdf(self, working_pdf: Path, work_dir: Path, page_count: int) -> tuple[Path, int, int]:
-        if page_count < 7:
-            raise RuntimeError("PDF页数过少，无法按M-3/M/M+3建立中间页锚点")
-
-        def log(msg: str) -> None:
-            self.after(0, self.append_log, f"[{working_pdf.name}] {msg}")
-
-        def call_llm_line_a(stage: str, prompt: str, image_paths: list[Path]) -> str:
-            trace_path = work_dir / "llm_trace.md"
-            api_base = self.api_base_var.get().strip()
-            model = self.model_var.get().strip()
-            append_llm_trace(
-                trace_path=trace_path,
-                stage=stage,
-                api_base=api_base,
-                model=model,
-                prompt=prompt,
-                reply="请求已发送，等待服务端返回。",
-                image_paths=image_paths,
-                event="请求",
-            )
-            try:
-                reply = chat_with_images(
-                    api_base=api_base,
-                    api_key=self.api_key_var.get().strip(),
-                    model=model,
-                    prompt=prompt,
-                    image_paths=image_paths,
-                    timeout_sec=self._llm_timeout_sec(),
-                    enable_thinking=False,
-                    use_global_semaphore=False,
-                )
-            except Exception as exc:
-                append_llm_trace(
-                    trace_path=trace_path,
-                    stage=stage,
-                    api_base=api_base,
-                    model=model,
-                    prompt=prompt,
-                    reply=f"{type(exc).__name__}: {exc}",
-                    image_paths=image_paths,
-                    event="异常",
-                )
-                raise
-            append_llm_trace(
-                trace_path=trace_path,
-                stage=stage,
-                api_base=api_base,
-                model=model,
-                prompt=prompt,
-                reply=reply,
-                image_paths=image_paths,
-                event="响应",
-            )
-            return reply
-
-        return build_cloud_page_map(
-            pdf_path=working_pdf,
-            total_pages=page_count,
-            out_dir=work_dir,
-            call_llm=call_llm_line_a,
-            logger=log,
-        )
-
-    def _process_pdf(
-        self,
-        working_pdf: Path,
-        out_pdf: Path,
-        work_dir: Path,
-        page_count: int,
-        threshold: int,
-        page_map_future: Future[tuple[Path, int, int]] | None = None,
-    ) -> str:
-        def log(msg: str) -> None:
-            self.after(0, self.append_log, f"[{working_pdf.name}] {msg}")
-
-        def ensure_not_stopped() -> None:
-            if self.stop_event.is_set():
-                raise RuntimeError("用户请求停止")
-
-        def call_llm(stage: str, prompt: str, image_paths: list[Path]) -> str:
-            trace_path = work_dir / "llm_trace.md"
-            api_base = self.api_base_var.get().strip()
-            model = self.model_var.get().strip()
-            append_llm_trace(
-                trace_path=trace_path,
-                stage=stage,
-                api_base=api_base,
-                model=model,
-                prompt=prompt,
-                reply="请求已发送，等待服务端返回。",
-                image_paths=image_paths,
-                event="请求",
-            )
-            try:
-                reply = chat_with_images(
-                    api_base=api_base,
-                    api_key=self.api_key_var.get().strip(),
-                    model=model,
-                    prompt=prompt,
-                    image_paths=image_paths,
-                    timeout_sec=self._llm_timeout_sec(),
-                    enable_thinking=False,
-                )
-            except Exception as exc:
-                append_llm_trace(
-                    trace_path=trace_path,
-                    stage=stage,
-                    api_base=api_base,
-                    model=model,
-                    prompt=prompt,
-                    reply=f"{type(exc).__name__}: {exc}",
-                    image_paths=image_paths,
-                    event="异常",
-                )
-                raise
-            append_llm_trace(
-                trace_path=trace_path,
-                stage=stage,
-                api_base=api_base,
-                model=model,
-                prompt=prompt,
-                reply=reply,
-                image_paths=image_paths,
-                event="响应",
-            )
-            return reply
-
-        def call_content_llm(stage: str, prompt: str, image_paths: list[Path]) -> str:
-            trace_path = work_dir / "llm_trace.md"
-            api_base = self.content_api_base_var.get().strip()
-            api_key = self.content_api_key_var.get().strip()
-            model = self.content_model_var.get().strip()
-            if not api_base or not api_key or not model:
-                raise RuntimeError("请完整填写二阶段API地址、API密钥和模型")
-            append_llm_trace(
-                trace_path=trace_path,
-                stage=stage,
-                api_base=api_base,
-                model=model,
-                prompt=prompt,
-                reply="请求已发送，等待服务端返回。",
-                image_paths=image_paths,
-                event="请求",
-            )
-            try:
-                reply = chat_with_images(
-                    api_base=api_base,
-                    api_key=api_key,
-                    model=model,
-                    prompt=prompt,
-                    image_paths=image_paths,
-                    timeout_sec=self._llm_timeout_sec(),
-                    enable_thinking=False,
-                )
-            except Exception as exc:
-                append_llm_trace(
-                    trace_path=trace_path,
-                    stage=stage,
-                    api_base=api_base,
-                    model=model,
-                    prompt=prompt,
-                    reply=f"{type(exc).__name__}: {exc}",
-                    image_paths=image_paths,
-                    event="异常",
-                )
-                raise
-            append_llm_trace(
-                trace_path=trace_path,
-                stage=stage,
-                api_base=api_base,
-                model=model,
-                prompt=prompt,
-                reply=reply,
-                image_paths=image_paths,
-                event="响应",
-            )
-            return reply
-
-        doc = fitz.open(working_pdf)
-        try:
-            total_pages = doc.page_count
-        finally:
-            doc.close()
-
-        ok_safe, safe_reason, _ = check_pdf_safety(working_pdf)
-        if not ok_safe:
-            raise RuntimeError(f"安全保险拦截: {safe_reason}")
-        if detect_vertical_text_pdf(working_pdf):
-            raise RuntimeError("入口预检拦截: 暂不支持竖排排版书籍")
-        if detect_2up_spread_pdf(working_pdf):
-            raise RuntimeError("入口预检拦截: 暂不支持双排宽页扫描书籍")
-        log("[版式画像] 横排单页正常顺序")
-
-        if total_pages < 7:
-            raise RuntimeError("PDF页数过少，无法按M-3/M/M+3建立中间页锚点")
-
-        ensure_not_stopped()
-        local_pm_pool: ThreadPoolExecutor | None = None
-        if page_map_future is None:
-            local_pm_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lineA-pagemap")
-            page_map_future = local_pm_pool.submit(self._run_page_map_for_pdf, working_pdf, work_dir, total_pages)
-
-        try:
-            body_start_now: int | None = page_map_future.result()[1] if page_map_future.done() else None
-            ensure_not_stopped()
-            toc_start_physical: int | None = None
-            toc_end_physical: int | None = None
-            fallback_reason = ""
-            grid_reply = ""
-            try:
-                toc_start_physical, toc_end_physical, grid_reply = locate_toc_range_via_grid(
-                    pdf_path=working_pdf,
-                    body_start_physical=body_start_now,
-                    out_dir=work_dir,
-                    call_llm=call_llm,
-                    total_pages=total_pages,
-                    resolve_body_start=lambda: page_map_future.result()[1],
-                )
-                page_map_path, body_start_physical, page_offset = page_map_future.result()
-                log(f"[云端定位] 网格拼图命中详细目录范围: {toc_start_physical}-{toc_end_physical}")
-            except Exception as exc:
-                page_map_path, body_start_physical, page_offset = page_map_future.result()
-                fallback_reason = str(exc)
-                log(f"[目录兜底] 云端网格定位未命中({fallback_reason})，将正文前全部页面 1-{body_start_physical - 1} 送视觉模型识别")
-        finally:
-            if local_pm_pool is not None:
-                local_pm_pool.shutdown(wait=True)
-
-        toc_start_idx = (toc_start_physical - 1) if toc_start_physical is not None else 0
-        toc_end_idx = (toc_end_physical - 1) if toc_end_physical is not None else max(0, body_start_physical - 2)
-        toc_images: list[Path] = []
-        d = fitz.open(working_pdf)
-        try:
-            for pno in range(toc_start_idx, toc_end_idx + 1):
-                ensure_not_stopped()
-                p = work_dir / f"toc_{pno + 1:04d}.jpg"
-                pg = d.load_page(pno)
-                eff_scale = normalized_scale(pg, TARGET_TOC_LONG_SIDE)
-                pix = pg.get_pixmap(matrix=fitz.Matrix(eff_scale, eff_scale), alpha=False)
-                if pix.n > 3:
-                    pix = fitz.Pixmap(fitz.csRGB, pix)
-                pix.save(p, jpg_quality=85)
-                toc_images.append(p)
-        finally:
-            d.close()
-        ensure_not_stopped()
-
-        reextracted_two_stage = False
-        if fallback_reason:
-            actual_toc_pages = list(range(toc_start_idx + 1, toc_end_idx + 2))
-            (work_dir / "toc_fallback.json").write_text(
-                json.dumps(
-                    {
-                        "触发原因": fallback_reason,
-                        "正文首页": body_start_physical,
-                        "发送物理页码": actual_toc_pages,
-                        "状态": "等待两阶段并发识别",
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-            toc_reply = self._recognize_toc_images(
-                toc_images,
-                "",
-                work_dir,
-                call_llm,
-                call_content_llm,
-            )
-            reextracted_two_stage = True
-            (work_dir / "toc_fallback.json").write_text(
-                json.dumps(
-                    {
-                        "触发原因": fallback_reason,
-                        "正文首页": body_start_physical,
-                        "发送物理页码": actual_toc_pages,
-                        "状态": "两阶段并发兜底完成",
-                        "实际目录物理页码": actual_toc_pages,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-        else:
-            actual_toc_pages = list(range(toc_start_idx + 1, toc_end_idx + 2))
-            log(f"[目录] pages={toc_start_idx + 1}-{toc_end_idx + 1}, images={len(toc_images)}")
-            toc_reply = self._recognize_toc_images(
-                toc_images,
-                "",
-                work_dir,
-                call_llm,
-                call_content_llm,
-            )
-
-        ensure_not_stopped()
-        toc_text = extract_toc_block(toc_reply)
-        if not toc_text.strip():
-            raise RuntimeError("目录块为空")
-        toc_md = work_dir / "toc_clean.md"
-        toc_md.write_text(toc_text.strip() + "\n", encoding="utf-8")
-        toc_items = fold_brief_toc_if_present(parse_toc_markdown(toc_md))
-        if not toc_items:
-            raise RuntimeError("无法解析目录Markdown")
-
-        candidate_physical_pages = actual_toc_pages
-
-        tmp_out = out_pdf.with_suffix(out_pdf.suffix + ".tmp")
-        if tmp_out.exists():
-            tmp_out.unlink()
-        try:
-            apply_toc(
-                pdf_path=working_pdf,
-                toc_items=toc_items,
-                output_pdf=tmp_out,
-                offset=page_offset,
-                page_map_path=page_map_path,
-            )
-            tmp_out.replace(out_pdf)
-            review_summary = work_dir / "toc_review_summary.md"
-            if review_summary.exists():
-                shutil.copy2(review_summary, work_dir / "toc_summary.md")
-        except Exception:
-            if tmp_out.exists():
-                try:
-                    tmp_out.unlink()
-                except Exception:
-                    pass
-            raise
-
-        _write_text(
-            work_dir / "process_meta.txt",
-            [
-                f"source={working_pdf}",
-                f"output={out_pdf}",
-                f"page_count={page_count}",
-                f"toc_threshold={threshold}",
-                f"toc_start={toc_start_idx + 1}",
-                f"toc_end={toc_end_idx + 1}",
-                f"toc_start_candidates={candidate_physical_pages}",
-                f"toc_method={'front_matter_fallback_two_stage' if (fallback_reason and reextracted_two_stage) else ('front_matter_fallback' if fallback_reason else 'candidate_two_stage')}",
-                f"toc_physical_pages={actual_toc_pages}",
-                f"page_map={page_map_path.name}",
-                f"body_start={body_start_physical}",
-                f"page_offset={page_offset}",
-                f"toc_items={len(toc_items)}",
-            ],
-        )
-        return f"toc_items={len(toc_items)}, page_map={page_map_path.name}, offset={page_offset}"
-
-    def _recognize_toc_images(
-        self,
-        toc_images: list[Path],
-        toc_prompt: str,
-        work_dir: Path,
-        call_llm: Callable[[str, str, list[Path]], str],
-        call_content_llm: Callable[[str, str, list[Path]], str],
-        page_densities: dict[int, int] | None = None,
-    ) -> str:
-        """按页密度均衡拆组并发识别目录，再按物理页顺序合并、整理。"""
-        del toc_prompt
-        raw_workers = getattr(self, "_max_workers", 16)
-        workers = max(1, int(raw_workers)) if isinstance(raw_workers, int) else 16
-        active_books = max(1, int(getattr(self, "_active_books", 1)))
-        global_concurrency = max(1, int(getattr(self, "_global_concurrency", 32)))
-        split_mode = "长图拼接自适应切分"
-        self.after(
-            0,
-            self.append_log,
-            f"[两阶段目录识别] 共 {len(toc_images)} 页（{split_mode}，并发书籍={active_books}，全局并发池={global_concurrency}）",
-        )
-        return recognize_two_stage(
-            toc_images=toc_images,
-            work_dir=work_dir,
-            call_llm=call_llm,
-            call_content_llm=call_content_llm,
-            max_workers=workers,
-            max_attempts=3,
-            page_densities=page_densities,
-            active_books=active_books,
-            global_concurrency=global_concurrency,
-        )
 
     def _write_reports(
         self,
@@ -1477,6 +984,7 @@ def _run_cli(args: argparse.Namespace) -> int:
     out_root = Path(args.output).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
 
+    triage_only = bool(getattr(args, "triage_only", False))
     if args.config:
         cfg_path = Path(args.config).resolve()
         if not cfg_path.exists():
@@ -1485,7 +993,6 @@ def _run_cli(args: argparse.Namespace) -> int:
         cfg: dict[str, object] = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     else:
         cfg = load_api_config_from_2json()
-        # Also pick up content_* keys from llm.json if present
         for cand in (Path(__file__).with_name("llm.json"), Path.cwd() / "llm.json"):
             if cand.exists():
                 raw = json.loads(cand.read_text(encoding="utf-8-sig"))
@@ -1494,7 +1001,7 @@ def _run_cli(args: argparse.Namespace) -> int:
                         cfg.setdefault(k, raw[k].strip())
                 break
 
-    if not str(cfg.get("api_key", "")).strip():
+    if not triage_only and not str(cfg.get("api_key", "")).strip():
         print("[错误] 未找到有效的 api_key，请通过 --config 指定 llm.json 或在工作目录放置 llm.json", file=sys.stderr)
         return 2
 
@@ -1514,68 +1021,32 @@ def _run_cli(args: argparse.Namespace) -> int:
 
     retain = not args.no_keep_intermediates
     runner = _HeadlessApp(cfg, retain_intermediates=retain, force_rebuild=args.force)
-    failed = 0
 
-    runner._active_books = 1
-    prepared_cli: list[tuple[int, Path, Path, Path, int]] = []
-    for idx, pdf in enumerate(pdfs, 1):
-        rel_path = str(pdf.relative_to(base_dir))
-        try:
-            page_count = pdf_page_count(pdf)
-            toc_count, numeric_toc_count = toc_item_stats(pdf)
-            needs_proc = args.force or toc_count == 0 or (numeric_toc_count >= 20 and numeric_toc_count / max(1, toc_count) >= 0.8)
-            if not needs_proc:
-                print(f"[跳过] {pdf.name}: 已有正常目录（{toc_count} 条），如需重做请加 --force", flush=True)
-                continue
-            out_pdf = output_pdf_path(out_root, rel_path)
-            out_pdf.parent.mkdir(parents=True, exist_ok=True)
-            work_dir = book_work_dir(out_root, rel_path)
-            work_dir.mkdir(parents=True, exist_ok=True)
-            prepared_cli.append((idx, pdf, out_pdf, work_dir, page_count))
-        except Exception as exc:
-            print(f"[失败] {pdf.name}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-            failed += 1
+    targets = [
+        (pdf, str(pdf.relative_to(base_dir)), output_pdf_path(out_root, str(pdf.relative_to(base_dir))), book_work_dir(out_root, str(pdf.relative_to(base_dir))))
+        for pdf in pdfs
+    ]
 
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="lineA-pagemap") as page_map_pool:
-        pm_futures = {
-            idx: page_map_pool.submit(runner._run_page_map_for_pdf, pdf, work_dir, page_count)
-            for idx, pdf, _out_pdf, work_dir, page_count in prepared_cli
-        }
-        for idx, pdf, out_pdf, work_dir, page_count in prepared_cli:
-            print(f"\n[{idx}/{len(pdfs)}] 处理: {pdf.name}", flush=True)
-            try:
-                t0 = time.perf_counter()
-                result = runner._process_pdf(
-                    pdf,
-                    out_pdf,
-                    work_dir,
-                    page_count,
-                    20,
-                    page_map_future=pm_futures[idx],
-                )
-                elapsed = time.perf_counter() - t0
-                if not retain:
-                    shutil.rmtree(work_dir, ignore_errors=True)
-                print(f"[成功] {pdf.name} -> {out_pdf} ({result}, {elapsed:.1f}s)", flush=True)
-            except Exception as exc:
-                if out_pdf.exists():
-                    try:
-                        out_pdf.unlink()
-                    except Exception:
-                        pass
-                if pdf.exists() and pdf.resolve() != out_pdf.resolve():
-                    try:
-                        shutil.copy2(pdf, out_pdf)
-                    except Exception:
-                        pass
-                if work_dir.exists():
-                    try:
-                        (work_dir / "error.txt").write_text(f"{type(exc).__name__}: {exc}\n", encoding="utf-8")
-                    except Exception:
-                        pass
-                print(f"[失败] {pdf.name}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-                failed += 1
-
+    jobs = run_batch(
+        targets,
+        call_llm_factory=lambda wd: runner._make_llm_callers(wd)[0],
+        call_content_llm_factory=lambda wd: runner._make_llm_callers(wd)[1],
+        force=bool(args.force),
+        toc_range_mode=str(runner.__dict__.get("_toc_range_mode", "auto") or "auto"),
+        triage_only=triage_only,
+        retain_intermediates=retain,
+        max_workers=max(1, int(runner.__dict__.get("_global_concurrency", 32) or 32)),
+        clean_attachments=False,
+        logger=lambda msg: print(msg, flush=True),
+        on_book_start=lambda idx, total, pdf: print(f"\n[{idx}/{total}] 处理: {pdf.name}", flush=True),
+        on_book_skip=lambda _i, _t, pdf, spec: print(f"[跳过] {pdf.name}: {spec.reason}，如需重做请加 --force", flush=True),
+        on_book_done=lambda _i, _t, pdf, out_pdf, summary, sec: print(
+            f"[成功] {pdf.name}" + ("" if triage_only else f" -> {out_pdf}") + f" ({summary}, {sec:.1f}s)",
+            flush=True,
+        ),
+        on_book_fail=lambda _i, _t, pdf, exc: print(f"[失败] {pdf.name}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True),
+    )
+    failed = sum(1 for j in jobs if j.status == "failed")
     return 1 if failed else 0
 
 
@@ -1589,6 +1060,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--output", "-o", help="输出根目录（CLI 模式必填）")
     parser.add_argument("--config", "-c", help="llm.json 配置文件路径（默认读取当前目录或包目录的 llm.json）")
     parser.add_argument("--force", action="store_true", help="强制清除已有目录并重新识别")
+    parser.add_argument("--triage-only", action="store_true", help="仅运行阶段一（安全预检与 BookSpec 输出，0 大模型调用）")
     parser.add_argument("--no-keep-intermediates", action="store_true", help="处理完成后不保留 .work_* 中间件目录")
     args = parser.parse_args(argv)
 
