@@ -5,10 +5,10 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from pdf_toc_cloud.attachments import clean_target_attachments_in_place
-from pdf_toc_cloud.models import BookSpec, PdfJobResult
-from pdf_toc_cloud.pipeline import LlmCallable, run_pipeline
-from pdf_toc_cloud.triage import run_triage
+from pdf_toc_cloud.entry.attachments import clean_target_attachments_in_place
+from pdf_toc_cloud.entry.triage import run_triage
+from pdf_toc_cloud.core.models import BookSpec, PdfJobResult, StageTimer
+from pdf_toc_cloud.processing.pipeline import LlmCallable, run_pipeline
 
 
 Logger = Callable[[str], None]
@@ -22,6 +22,7 @@ def run_batch(
     call_content_llm_factory: Callable[[Path], LlmCallable],
     force: bool = False,
     toc_range_mode: str = "auto",
+    s2_mode: str = "auto",
     triage_only: bool = False,
     retain_intermediates: bool = True,
     max_workers: int = 32,
@@ -45,16 +46,18 @@ def run_batch(
             on_book_start(idx, total, pdf_path)
 
         t0 = time.perf_counter()
+        timer = StageTimer()
         try:
             call_llm = None if triage_only else call_llm_factory(work_dir)
-            spec = run_triage(
-                pdf_path=pdf_path,
-                work_dir=work_dir,
-                call_llm=call_llm,
-                force=force,
-                logger=log,
-                should_stop=should_stop,
-            )
+            with timer.stage("triage"):
+                spec = run_triage(
+                    pdf_path=pdf_path,
+                    work_dir=work_dir,
+                    call_llm=call_llm,
+                    force=force,
+                    logger=log,
+                    should_stop=should_stop,
+                )
 
             if spec.status == "SKIP":
                 if on_book_skip:
@@ -100,7 +103,11 @@ def run_batch(
                 )
                 continue
 
-            removed = clean_target_attachments_in_place(pdf_path) if clean_attachments else 0
+            if clean_attachments:
+                with timer.stage("clean_attachments"):
+                    removed = clean_target_attachments_in_place(pdf_path)
+            else:
+                removed = 0
             out_pdf.parent.mkdir(parents=True, exist_ok=True)
             job, summary = run_pipeline(
                 spec,
@@ -109,18 +116,24 @@ def run_batch(
                 call_llm=call_llm_factory(work_dir),
                 call_content_llm=call_content_llm_factory(work_dir),
                 toc_range_mode=toc_range_mode,
+                s2_mode=s2_mode,
                 max_workers=max_workers,
                 logger=log,
                 should_stop=should_stop,
                 relative_path=rel_path,
                 attachments_removed=removed,
+                timer=timer,
             )
             elapsed = time.perf_counter() - t0
-            if not retain_intermediates:
+            output_in_work_dir = bool(
+                job.output and Path(job.output).resolve().parent == work_dir.resolve()
+            )
+            if not retain_intermediates and not output_in_work_dir:
                 shutil.rmtree(work_dir, ignore_errors=True)
                 job.work_dir = None
             if on_book_done:
                 on_book_done(idx, total, pdf_path, out_pdf, summary, elapsed)
+            log(f"[耗时明细] {pdf_path.name}: {timer.format_line()}")
             results.append(job)
         except Exception as exc:
             if not triage_only:
@@ -140,10 +153,12 @@ def run_batch(
                         (work_dir / "error.txt").write_text(
                             f"{type(exc).__name__}: {exc}\n", encoding="utf-8"
                         )
+                        timer.save(work_dir / "timings.json", source=str(pdf_path), status="failed")
                     except Exception:
                         pass
             if on_book_fail:
                 on_book_fail(idx, total, pdf_path, exc)
+            log(f"[耗时明细] {pdf_path.name}: {timer.format_line()}")
             results.append(
                 PdfJobResult(
                     source=str(pdf_path),

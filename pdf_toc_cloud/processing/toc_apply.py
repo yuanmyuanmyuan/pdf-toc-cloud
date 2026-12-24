@@ -9,7 +9,12 @@ try:
 except ImportError:
     import fitz  # type: ignore[no-redef]
 
-from pdf_toc_cloud.page_map import load_page_map, resolve_printed_page
+from pdf_toc_cloud.core.models import (
+    extract_spans_from_page_map,
+    load_page_map,
+    map_toc_items_to_physical,
+    resolve_printed_page,
+)
 
 
 CHINESE_DIGITS = {
@@ -158,16 +163,22 @@ def apply_toc(
     output_pdf: Path,
     offset: int,
     page_map_path: Path | None = None,
+    page_map: dict[str, Any] | None = None,
+    toc_phys_pages: list[int | None] | None = None,
 ) -> None:
-    page_map = load_page_map(page_map_path) if page_map_path and page_map_path.exists() else None
-    body_start_phys = (
-        int(page_map["body_start_physical_page"])
-        if page_map and isinstance(page_map.get("body_start_physical_page"), int)
-        else max(1, int(offset) + 1)
+    resolved_page_map = page_map if page_map is not None else (
+        load_page_map(page_map_path) if page_map_path and page_map_path.exists() else None
     )
+    spans = extract_spans_from_page_map(resolved_page_map)
+    if spans:
+        body_start_phys = spans[0].phys_start
+    elif resolved_page_map and isinstance(resolved_page_map.get("body_start_physical_page"), int):
+        body_start_phys = int(resolved_page_map["body_start_physical_page"])
+    else:
+        body_start_phys = max(1, int(offset) + 1)
 
     def _resolve_body_phys(printed_page: int) -> int:
-        resolved = resolve_printed_page(page_map, int(printed_page)) if page_map else None
+        resolved = resolve_printed_page(resolved_page_map, int(printed_page)) if resolved_page_map else None
         if resolved is None:
             resolved = int(printed_page) + int(offset)
         return resolved
@@ -182,28 +193,67 @@ def apply_toc(
 
     doc = fitz.open(pdf_path)
     try:
+        max_pages = doc.page_count
+        resolved_items: list[tuple[int, str, int]] = []
+        if spans:
+            front_mapped: list[tuple[int, str, int]] = []
+            body_input: list[tuple[int, str, int]] = []
+            body_toc_phys: list[int | None] = []
+            has_phys = toc_phys_pages is not None and len(toc_phys_pages) == len(toc_items)
+            for idx, (level, title, printed_page) in enumerate(toc_items):
+                if (
+                    first_body_idx is not None
+                    and idx < first_body_idx
+                    and _FRONT_MATTER_TITLE_RE.search(title.strip())
+                    and body_start_phys > 1
+                ):
+                    front_phys = min(body_start_phys - 1, max(1, int(printed_page)))
+                    front_mapped.append((int(level), title, front_phys))
+                else:
+                    body_input.append((int(level), title, int(printed_page)))
+                    body_toc_phys.append(toc_phys_pages[idx] if has_phys else None)
+            body_mapped = map_toc_items_to_physical(
+                spans,
+                body_input,
+                total_pages=max_pages,
+                toc_phys_pages=body_toc_phys if has_phys else None,
+            )
+            body_iter = iter(body_mapped)
+            front_iter = iter(front_mapped)
+            for idx, (_level, title, _printed_page) in enumerate(toc_items):
+                if (
+                    first_body_idx is not None
+                    and idx < first_body_idx
+                    and _FRONT_MATTER_TITLE_RE.search(title.strip())
+                    and body_start_phys > 1
+                ):
+                    resolved_items.append(next(front_iter))
+                else:
+                    resolved_items.append(next(body_iter))
+        else:
+            for idx, (level, title, printed_page) in enumerate(toc_items):
+                physical_page = _resolve_body_phys(int(printed_page))
+                if (
+                    first_body_idx is not None
+                    and first_body_phys is not None
+                    and idx < first_body_idx
+                    and _FRONT_MATTER_TITLE_RE.search(title.strip())
+                    and physical_page >= first_body_phys
+                    and body_start_phys > 1
+                ):
+                    physical_page = min(body_start_phys - 1, max(1, int(printed_page)))
+                resolved_items.append((int(level), title, physical_page))
+
         toc_for_pdf: list[list[Any]] = []
         prev_level = 1
         first_item = True
-        max_pages = doc.page_count
-        for idx, (level, title, printed_page) in enumerate(toc_items):
+        for level, title, physical_page in resolved_items:
             safe_level = max(1, int(level))
             if first_item:
                 safe_level = 1
                 first_item = False
             elif safe_level > prev_level + 1:
                 safe_level = prev_level + 1
-            physical_page = _resolve_body_phys(int(printed_page))
-            # Prevent front-matter items (e.g. 前言 | 20) from jumping after Chapter 1 via body offset
-            if (
-                first_body_idx is not None
-                and first_body_phys is not None
-                and idx < first_body_idx
-                and _FRONT_MATTER_TITLE_RE.search(title.strip())
-                and physical_page >= first_body_phys
-                and body_start_phys > 1
-            ):
-                physical_page = min(body_start_phys - 1, max(1, int(printed_page)))
             if not (1 <= physical_page <= max_pages):
                 continue
             toc_for_pdf.append([safe_level, title, physical_page])

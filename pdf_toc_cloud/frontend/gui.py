@@ -1,220 +1,49 @@
 from __future__ import annotations
 
-import argparse
 import json
-import math
-import os
 import shutil
-import sys
 import threading
 import time
-from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
-try:
-    import pymupdf as fitz
-except ImportError:
-    import fitz  # type: ignore[no-redef]
-
-if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from pdf_toc_cloud.attachments import (
+from pdf_toc_cloud.entry.attachments import (
     clean_target_attachments_in_place,
     pdf_page_count,
     toc_item_stats,
 )
-from pdf_toc_cloud.llm_client import (
-    append_llm_trace,
-    chat_with_images,
+from pdf_toc_cloud.entry.triage import should_process_toc
+from pdf_toc_cloud.frontend.config import (
+    ACTIVE_LLM_CONFIG_PATH,
+    DEFAULT_API_BASE,
+    DEFAULT_LLM_TIMEOUT_SEC,
+    DEFAULT_S2_MODE,
+    DEFAULT_STAGE1_MODEL,
+    DEFAULT_STAGE2_MODEL,
+    LLM_DATA_DIR,
+    VALID_S2_MODES,
+    backup_active_config,
+    load_api_config,
+    make_llm_callers,
+    mask_api_key,
+    normalize_s2_mode,
+    resolve_concurrency,
+    sanitize_config_name,
+    save_api_config,
 )
-from pdf_toc_cloud.models import PdfJobResult
-from pdf_toc_cloud.scheduler import run_batch
-
-
-def ensure_utf8_runtime() -> None:
-    os.environ["PYTHONUTF8"] = "1"
-    os.environ["PYTHONIOENCODING"] = "utf-8"
-    if os.name == "nt":
-        try:
-            import ctypes
-
-            ctypes.windll.kernel32.SetConsoleCP(65001)
-            ctypes.windll.kernel32.SetConsoleOutputCP(65001)
-        except Exception:
-            pass
-    for stream_name in ("stdout", "stderr"):
-        stream = getattr(sys, stream_name, None)
-        try:
-            if stream is not None and hasattr(stream, "reconfigure"):
-                stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
-
-
-def load_api_config_from_2json() -> dict[str, object]:
-    candidates = [
-        Path(__file__).with_name("llm.json"),
-        Path.cwd() / "llm.json",
-        Path(__file__).with_name("gui_config.json"),
-        Path.cwd() / "gui_config.json",
-        Path(__file__).with_name("2.json"),
-        Path.cwd() / "2.json",
-    ]
-    cfg: dict[str, object] = {}
-    source: str | None = None
-    for p in candidates:
-        if not p.exists():
-            continue
-        try:
-            raw = json.loads(p.read_text(encoding="utf-8-sig"))
-        except Exception:
-            continue
-        got_any = False
-        for key in ("api_base", "api_key", "model"):
-            v = raw.get(key)
-            if isinstance(v, str) and v.strip():
-                cfg.setdefault(key, v.strip())
-                got_any = True
-        retain_intermediates = raw.get("retain_intermediates")
-        if isinstance(retain_intermediates, bool):
-            cfg.setdefault("retain_intermediates", retain_intermediates)
-            got_any = True
-        llm_timeout_sec = raw.get("llm_timeout_sec")
-        if isinstance(llm_timeout_sec, int) and llm_timeout_sec > 0:
-            cfg.setdefault("llm_timeout_sec", llm_timeout_sec)
-            got_any = True
-        max_workers = raw.get("max_workers")
-        if isinstance(max_workers, int) and max_workers > 0:
-            cfg.setdefault("max_workers", max_workers)
-            got_any = True
-        if got_any and source is None:
-            source = str(p)
-    if source:
-        cfg["_source"] = source
-    return cfg
-
-
-def load_content_api_config() -> dict[str, str]:
-    path = Path(__file__).with_name("llm.json")
-    if not path.exists():
-        return {}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8-sig"))
-    except Exception:
-        return {}
-    key_map = {
-        "api_base": "content_api_base",
-        "api_key": "content_api_key",
-        "model": "content_model",
-    }
-    return {
-        target: value.strip()
-        for target, source in key_map.items()
-        if isinstance((value := raw.get(source)), str) and value.strip()
-    }
-
-
-def toc_threshold_for_pages(page_count: int) -> int:
-    return max(3, math.ceil(page_count / 100) * 3)
-
-
-def format_elapsed(seconds: float) -> str:
-    total = max(0.0, float(seconds))
-    whole = int(total)
-    hours, rem = divmod(whole, 3600)
-    minutes, secs = divmod(rem, 60)
-    if hours:
-        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
-    return f"{minutes:02d}:{secs:02d}"
-
-
-def bool_zh(value: bool) -> str:
-    return "是" if value else "否"
-
-
-def status_zh(status: str) -> str:
-    return {
-        "processed": "已处理",
-        "preprocessed": "已预处理",
-        "skipped": "跳过",
-        "failed": "失败",
-    }.get(status, status)
-
-
-def reason_zh(reason: str) -> str:
-    return {
-        "no_toc": "无目录",
-        "toc_too_many": "目录条目接近或超过PDF页数",
-        "toc_mostly_numeric": "目录中大量条目标题为纯数字",
-        "toc_too_few": "目录条目太少",
-        "ok": "目录正常",
-        "forced": "已启用强制重新处理",
-    }.get(reason, reason)
-
-
-def should_process_toc(page_count: int, toc_count: int, numeric_toc_count: int = 0) -> tuple[bool, str, int]:
-    del page_count
-    threshold = max(20, math.ceil(toc_count * 0.8))
-    if toc_count <= 0:
-        return True, "no_toc", threshold
-    if numeric_toc_count >= threshold:
-        return True, "toc_mostly_numeric", threshold
-    return False, "ok", threshold
-
-
-def _write_text(path: Path, lines: list[str]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-
-def _safe_dir_name(stem: str) -> str:
-    cleaned = stem.rstrip(" .")
-    return cleaned or "untitled"
-
-
-def output_pdf_path(out_root: Path, relative_pdf: str) -> Path:
-    return out_root / Path(relative_pdf).name
-
-
-def book_work_dir(out_root: Path, relative_pdf: str) -> Path:
-    return out_root / "附件" / _safe_dir_name(Path(relative_pdf).stem)
-
-
-def _save_watermarked_candidate_png(
-    page: fitz.Page,
-    scale: float,
-    physical_page: int,
-    out_path: Path,
-) -> None:
-    """Render candidate TOC page with a clear top red banner showing PHYSICAL_PAGE = <N>."""
-    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
-    banner_h = max(28, min(52, int(round(pix.height * 0.04))))
-    with fitz.open() as canvas_doc:
-        canvas_page = canvas_doc.new_page(
-            width=float(pix.width),
-            height=float(pix.height + banner_h),
-        )
-        banner_rect = fitz.Rect(0, 0, float(pix.width), float(banner_h))
-        canvas_page.draw_rect(banner_rect, color=(0.82, 0.10, 0.10), fill=(0.82, 0.10, 0.10))
-        font_size = max(10.0, min(24.0, banner_h * 0.56))
-        font_size = min(font_size, max(6.0, pix.width / 14.0))
-        canvas_page.insert_textbox(
-            banner_rect,
-            f"PHYSICAL_PAGE = {physical_page}",
-            fontsize=font_size,
-            fontname="helv",
-            color=(1.0, 1.0, 1.0),
-            align=fitz.TEXT_ALIGN_CENTER,
-        )
-        img_rect = fitz.Rect(0, float(banner_h), float(pix.width), float(pix.height + banner_h))
-        canvas_page.insert_image(img_rect, pixmap=pix)
-        canvas_page.get_pixmap(alpha=False).save(out_path)
+from pdf_toc_cloud.frontend.reporting import (
+    book_work_dir,
+    bool_zh,
+    find_duplicate_output_names,
+    format_elapsed,
+    output_pdf_path,
+    reason_zh,
+    write_reports,
+)
+from pdf_toc_cloud.core.models import PdfJobResult
+from pdf_toc_cloud.core.scheduler import run_batch
 
 
 class App(tk.Tk):
@@ -227,22 +56,23 @@ class App(tk.Tk):
         self.pdf_var = tk.StringVar()
         self.input_dir_var = tk.StringVar()
         self.out_dir_var = tk.StringVar()
-        api_cfg = load_api_config_from_2json()
-        self.api_base_var = tk.StringVar(value=api_cfg.get("api_base", "https://dashscope.aliyuncs.com/compatible-mode/v1"))
-        self.api_key_var = tk.StringVar(value=api_cfg.get("api_key", ""))
-        self.model_var = tk.StringVar(value=api_cfg.get("model", "qwen3-vl-plus"))
-        self.llm_timeout_var = tk.StringVar(value=str(api_cfg.get("llm_timeout_sec", 900)))
-        self._max_workers = int(api_cfg.get("max_workers", 10) or 10)
+        api_cfg = load_api_config()
+        self.api_base_var = tk.StringVar(value=str(api_cfg.get("api_base", DEFAULT_API_BASE)))
+        self.api_key_var = tk.StringVar(value=str(api_cfg.get("api_key", "")))
+        self.model_var = tk.StringVar(value=str(api_cfg.get("model", DEFAULT_STAGE1_MODEL)))
+        self.llm_timeout_var = tk.StringVar(value=str(api_cfg.get("llm_timeout_sec", DEFAULT_LLM_TIMEOUT_SEC)))
+        self._global_concurrency = resolve_concurrency(api_cfg)
+        self._toc_range_mode = str(api_cfg.get("toc_range_mode", "auto") or "auto")
+        self.s2_mode_var = tk.StringVar(value=normalize_s2_mode(api_cfg.get("s2_mode", DEFAULT_S2_MODE)))
         self.retain_intermediates_var = tk.BooleanVar(value=bool(api_cfg.get("retain_intermediates", True)))
         self.force_reprocess_var = tk.BooleanVar(value=False)
-        content_cfg = load_content_api_config()
         self.content_api_base_var = tk.StringVar(
-            value=content_cfg.get("api_base", "https://dashscope.aliyuncs.com/compatible-mode/v1")
+            value=str(api_cfg.get("content_api_base", DEFAULT_API_BASE))
         )
-        self.content_api_key_var = tk.StringVar(value=content_cfg.get("api_key", ""))
-        self.content_model_var = tk.StringVar(value=content_cfg.get("model", "qwen3.7-flash"))
+        self.content_api_key_var = tk.StringVar(value=str(api_cfg.get("content_api_key", "")))
+        self.content_model_var = tk.StringVar(value=str(api_cfg.get("content_model", DEFAULT_STAGE2_MODEL)))
         self.status_var = tk.StringVar(value="就绪")
-        self.api_cfg_source = api_cfg.get("_source", "")
+        self.api_cfg_source = str(api_cfg.get("_source", ""))
         self._build_ui()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -294,6 +124,15 @@ class App(tk.Tk):
             variable=self.retain_intermediates_var,
         )
         self.retain_intermediates_check.pack(side="left", padx=(18, 0))
+        ttk.Label(option_row, text="S2审查").pack(side="left", padx=(18, 4))
+        self.s2_mode_combo = ttk.Combobox(
+            option_row,
+            textvariable=self.s2_mode_var,
+            values=VALID_S2_MODES,
+            state="readonly",
+            width=8,
+        )
+        self.s2_mode_combo.pack(side="left")
 
         btn_row = ttk.Frame(root)
         btn_row.grid(row=11, column=1, sticky="w", pady=(2, 4))
@@ -337,57 +176,93 @@ class App(tk.Tk):
             self.out_dir_var.set(p)
 
     def _save_config(self, *, write_log: bool) -> None:
-        p = Path(__file__).with_name("llm.json")
-        cfg: dict[str, object] = {}
-        if p.exists():
-            try:
-                raw = json.loads(p.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    cfg.update(raw)
-            except Exception:
-                pass
-        cfg.update(
-            {
-                "api_base": self.api_base_var.get().strip(),
-                "api_key": self.api_key_var.get().strip(),
-                "model": self.model_var.get().strip(),
-                "llm_timeout_sec": self._llm_timeout_sec(),
-                "retain_intermediates": self.retain_intermediates_var.get(),
-            }
+        saved = save_api_config(
+            api_base=self.api_base_var.get(),
+            api_key=self.api_key_var.get(),
+            model=self.model_var.get(),
+            content_api_base=self.content_api_base_var.get(),
+            content_api_key=self.content_api_key_var.get(),
+            content_model=self.content_model_var.get(),
+            llm_timeout_sec=self._llm_timeout_sec(),
+            retain_intermediates=self.retain_intermediates_var.get(),
+            global_concurrency=self._global_concurrency,
+            s2_mode=self.s2_mode_var.get(),
+            toc_range_mode=self._toc_range_mode,
         )
-        for transient_path_key in ("pdf", "input_dir", "out_dir"):
-            cfg.pop(transient_path_key, None)
-        cfg.update(
-            {
-                "content_api_base": self.content_api_base_var.get().strip(),
-                "content_api_key": self.content_api_key_var.get().strip(),
-                "content_model": self.content_model_var.get().strip(),
-            }
-        )
-        p.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
         if write_log:
-            self.append_log(f"[配置] 已保存：{p}")
+            self.append_log(f"[配置] 已保存：{saved}")
 
     def save_config(self) -> None:
+        name = simpledialog.askstring(
+            "保存配置",
+            "请输入新配置名称（将保存在 core/llm_data/ 目录下）：",
+            parent=self,
+        )
+        if name is None or not name.strip():
+            return
         try:
-            self._save_config(write_log=True)
+            filename = sanitize_config_name(name)
+            LLM_DATA_DIR.mkdir(parents=True, exist_ok=True)
+            target = LLM_DATA_DIR / filename
+            saved = save_api_config(
+                api_base=self.api_base_var.get(),
+                api_key=self.api_key_var.get(),
+                model=self.model_var.get(),
+                content_api_base=self.content_api_base_var.get(),
+                content_api_key=self.content_api_key_var.get(),
+                content_model=self.content_model_var.get(),
+                llm_timeout_sec=self._llm_timeout_sec(),
+                retain_intermediates=self.retain_intermediates_var.get(),
+                global_concurrency=self._global_concurrency,
+                s2_mode=self.s2_mode_var.get(),
+                toc_range_mode=self._toc_range_mode,
+                target_path=target,
+            )
+            self._save_config(write_log=False)
+            self.append_log(f"[配置] 已保存到：{saved}")
         except Exception as exc:
             messagebox.showerror("配置错误", str(exc))
 
     def load_config(self) -> None:
-        p = filedialog.askopenfilename(title="加载配置", filetypes=[("JSON", "*.json"), ("All", "*.*")])
+        LLM_DATA_DIR.mkdir(parents=True, exist_ok=True)
+        p = filedialog.askopenfilename(
+            title="加载配置",
+            initialdir=str(LLM_DATA_DIR),
+            filetypes=[("JSON", "*.json"), ("All", "*.*")],
+        )
         if not p:
             return
-        cfg = json.loads(Path(p).read_text(encoding="utf-8"))
-        self.api_base_var.set(str(cfg.get("api_base", self.api_base_var.get())))
-        self.api_key_var.set(str(cfg.get("api_key", self.api_key_var.get())))
-        self.model_var.set(str(cfg.get("model", self.model_var.get())))
-        self.content_api_base_var.set(str(cfg.get("content_api_base", self.content_api_base_var.get())))
-        self.content_api_key_var.set(str(cfg.get("content_api_key", self.content_api_key_var.get())))
-        self.content_model_var.set(str(cfg.get("content_model", self.content_model_var.get())))
-        self.llm_timeout_var.set(str(cfg.get("llm_timeout_sec", self.llm_timeout_var.get())))
-        self.retain_intermediates_var.set(bool(cfg.get("retain_intermediates", True)))
-        self.append_log(f"[配置] 已加载：{p}")
+        try:
+            selected = Path(p)
+            raw = json.loads(selected.read_text(encoding="utf-8-sig"))
+            if not isinstance(raw, dict):
+                raise ValueError("配置文件顶层必须是 JSON 对象")
+
+            if selected.resolve() != ACTIVE_LLM_CONFIG_PATH.resolve():
+                backed_up = backup_active_config()
+                if backed_up is not None:
+                    self.append_log(f"[配置] 已将旧配置备份至：{backed_up}")
+
+            self.api_base_var.set(str(raw.get("api_base") or DEFAULT_API_BASE).strip())
+            self.api_key_var.set(str(raw.get("api_key") or "").strip())
+            self.model_var.set(str(raw.get("model") or DEFAULT_STAGE1_MODEL).strip())
+            self.content_api_base_var.set(str(raw.get("content_api_base") or DEFAULT_API_BASE).strip())
+            self.content_api_key_var.set(str(raw.get("content_api_key") or "").strip())
+            self.content_model_var.set(str(raw.get("content_model") or DEFAULT_STAGE2_MODEL).strip())
+            self.llm_timeout_var.set(str(raw.get("llm_timeout_sec") or DEFAULT_LLM_TIMEOUT_SEC))
+            self.retain_intermediates_var.set(bool(raw.get("retain_intermediates", True)))
+            self.s2_mode_var.set(normalize_s2_mode(raw.get("s2_mode", DEFAULT_S2_MODE)))
+            self._toc_range_mode = str(raw.get("toc_range_mode") or "auto").strip().lower()
+            self._global_concurrency = resolve_concurrency(raw)
+
+            self._save_config(write_log=False)
+            self.append_log(
+                f"[配置] 已加载并覆盖 {ACTIVE_LLM_CONFIG_PATH.name}：{selected} | "
+                f"一阶段={self.model_var.get()} ({mask_api_key(self.api_key_var.get())}) | "
+                f"二阶段={self.content_model_var.get()} ({mask_api_key(self.content_api_key_var.get())})"
+            )
+        except Exception as exc:
+            messagebox.showerror("配置错误", str(exc))
 
     def stop_run(self) -> None:
         self.stop_event.set()
@@ -428,6 +303,18 @@ class App(tk.Tk):
         if input_dir and input_dir.exists() and input_dir.is_dir():
             return sorted(input_dir.rglob("*.pdf")), True, input_dir
         raise RuntimeError("请选择单个PDF或整个目录")
+
+    def _make_llm_callers(self, work_dir: Path):
+        return make_llm_callers(
+            work_dir,
+            api_base=self.api_base_var.get(),
+            api_key=self.api_key_var.get(),
+            model=self.model_var.get(),
+            content_api_base=self.content_api_base_var.get(),
+            content_api_key=self.content_api_key_var.get(),
+            content_model=self.content_model_var.get(),
+            timeout_sec=self._llm_timeout_sec(),
+        )
 
     def start_inventory_check(self) -> None:
         try:
@@ -497,74 +384,6 @@ class App(tk.Tk):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _make_llm_callers(self, work_dir: Path):
-        trace_path = work_dir / "llm_trace.md"
-
-        def _invoke(api_base: str, api_key: str, model: str, stage: str, prompt: str, image_paths: list[Path]) -> str:
-            append_llm_trace(
-                trace_path=trace_path,
-                stage=stage,
-                api_base=api_base,
-                model=model,
-                prompt=prompt,
-                reply="请求已发送，等待服务端返回。",
-                image_paths=image_paths,
-                event="请求",
-            )
-            try:
-                reply = chat_with_images(
-                    api_base=api_base,
-                    api_key=api_key,
-                    model=model,
-                    prompt=prompt,
-                    image_paths=image_paths,
-                    timeout_sec=self._llm_timeout_sec(),
-                    enable_thinking=False,
-                )
-            except Exception as exc:
-                append_llm_trace(
-                    trace_path=trace_path,
-                    stage=stage,
-                    api_base=api_base,
-                    model=model,
-                    prompt=prompt,
-                    reply=f"{type(exc).__name__}: {exc}",
-                    image_paths=image_paths,
-                    event="异常",
-                )
-                raise
-            append_llm_trace(
-                trace_path=trace_path,
-                stage=stage,
-                api_base=api_base,
-                model=model,
-                prompt=prompt,
-                reply=reply,
-                image_paths=image_paths,
-                event="响应",
-            )
-            return reply
-
-        def call_llm(stage: str, prompt: str, image_paths: list[Path]) -> str:
-            return _invoke(
-                str(self.api_base_var.get()).strip(),
-                str(self.api_key_var.get()).strip(),
-                str(self.model_var.get()).strip(),
-                stage,
-                prompt,
-                image_paths,
-            )
-
-        def call_content_llm(stage: str, prompt: str, image_paths: list[Path]) -> str:
-            api_base = str(self.content_api_base_var.get()).strip()
-            api_key = str(self.content_api_key_var.get()).strip()
-            model = str(self.content_model_var.get()).strip()
-            if not api_base or not api_key or not model:
-                raise RuntimeError("请完整填写二阶段API地址、API密钥和模型")
-            return _invoke(api_base, api_key, model, stage, prompt, image_paths)
-
-        return call_llm, call_content_llm
-
     def start_processing(self) -> None:
         out_root = Path(self.out_dir_var.get().strip()) if self.out_dir_var.get().strip() else None
         if out_root is None:
@@ -578,10 +397,7 @@ class App(tk.Tk):
         if not pdfs:
             messagebox.showerror("参数错误", "未找到可处理的PDF")
             return
-        output_names: dict[str, list[Path]] = {}
-        for pdf in pdfs:
-            output_names.setdefault(pdf.stem.casefold(), []).append(pdf)
-        duplicate_groups = [paths for paths in output_names.values() if len(paths) > 1]
+        duplicate_groups = find_duplicate_output_names(pdfs)
         if duplicate_groups:
             duplicate_text = "\n".join(str(path) for paths in duplicate_groups for path in paths)
             messagebox.showerror(
@@ -615,9 +431,10 @@ class App(tk.Tk):
                     call_llm_factory=lambda wd: self._make_llm_callers(wd)[0],
                     call_content_llm_factory=lambda wd: self._make_llm_callers(wd)[1],
                     force=force_reprocess,
-                    toc_range_mode=str(getattr(self, "_toc_range_mode", "auto") or "auto"),
+                    toc_range_mode=self._toc_range_mode,
+                    s2_mode=normalize_s2_mode(self.s2_mode_var.get()),
                     retain_intermediates=bool(self.retain_intermediates_var.get()),
-                    max_workers=max(1, int(getattr(self, "_global_concurrency", 32) or 32)),
+                    max_workers=self._global_concurrency,
                     clean_attachments=True,
                     logger=lambda msg: self.after(0, self.append_log, msg),
                     should_stop=self.stop_event.is_set,
@@ -633,7 +450,7 @@ class App(tk.Tk):
                 for job in report_jobs:
                     pdf_output_dir = book_work_dir(out_root, job.relative)
                     pdf_output_dir.mkdir(parents=True, exist_ok=True)
-                    self._write_reports(
+                    write_reports(
                         pdf_output_dir / "process_report.txt",
                         pdf_output_dir / "process_manifest.json",
                         [job],
@@ -685,7 +502,6 @@ class App(tk.Tk):
                     self.after(0, self.append_log, f"[预处理] ({index}/{len(pdfs)}) {pdf}")
                     try:
                         page_count = pdf_page_count(pdf)
-                        threshold = toc_threshold_for_pages(page_count)
                         attachments_removed = clean_target_attachments_in_place(pdf)
                         if attachments_removed:
                             self.after(0, self.append_log, f"[附件清理] {pdf.name}: removed={attachments_removed}")
@@ -734,7 +550,7 @@ class App(tk.Tk):
 
                 elapsed_seconds = time.perf_counter() - started_at
                 elapsed_text = format_elapsed(elapsed_seconds)
-                self._write_reports(summary_path, manifest_path, jobs, out_root, task_name="预处理", elapsed_seconds=elapsed_seconds)
+                write_reports(summary_path, manifest_path, jobs, out_root, task_name="预处理", elapsed_seconds=elapsed_seconds)
                 self.after(0, self.append_log, f"[总耗时] 预处理用时={elapsed_text} ({elapsed_seconds:.1f}s)")
                 self.after(0, self.append_log, f"[预处理报告] {summary_path}")
                 self.after(0, self._finish_preprocess_ok, str(out_root), elapsed_text)
@@ -744,97 +560,6 @@ class App(tk.Tk):
                 self.after(0, self._finish_err, str(exc))
 
         threading.Thread(target=worker, daemon=True).start()
-
-
-    def _write_reports(
-        self,
-        summary_path: Path,
-        manifest_path: Path,
-        jobs: list[PdfJobResult],
-        out_root: Path,
-        task_name: str = "处理",
-        elapsed_seconds: float | None = None,
-    ) -> None:
-        status_counts: dict[str, int] = {}
-        for job in jobs:
-            status_counts[job.status] = status_counts.get(job.status, 0) + 1
-        attachments_removed = sum(j.attachments_removed for j in jobs)
-        needs_process = sum(1 for j in jobs if j.needs_process)
-        no_need_process = sum(1 for j in jobs if j.status != "failed" and not j.needs_process)
-        detail_jobs = jobs
-        if task_name == "预处理":
-            detail_jobs = [j for j in jobs if j.needs_process or j.status == "failed"]
-        lines = [
-            f"任务={task_name}",
-            f"输出根目录={out_root}",
-            f"文件总数={len(jobs)}",
-            f"需要处理数量={needs_process}",
-            f"无需处理数量={no_need_process}",
-            f"清理附件数量={attachments_removed}",
-            "",
-            "统计:",
-        ]
-        if elapsed_seconds is not None:
-            lines.extend([
-                f"总耗时秒数={elapsed_seconds:.1f}",
-                f"总耗时={format_elapsed(elapsed_seconds)}",
-                "",
-            ])
-        for status, count in sorted(status_counts.items()):
-            lines.append(f"{status_zh(status)}={count}")
-        lines.append("")
-        lines.append("需要处理文件:" if task_name == "预处理" else "文件明细:")
-        for j in detail_jobs:
-            lines.append(
-                f"- 状态={status_zh(j.status)} 源文件={j.source} 相对路径={j.relative} "
-                f"页数={j.page_count} 目录条目={j.toc_count}/{j.toc_threshold} "
-                f"清理附件数量={j.attachments_removed} 需要处理={bool_zh(j.needs_process)}"
-            )
-            if j.error:
-                lines.append(f"  错误={j.error}")
-            if j.work_dir:
-                lines.append(f"  中间件目录={j.work_dir}")
-        _write_text(summary_path, lines)
-        chinese_jobs = [
-            {
-                "状态": status_zh(j.status),
-                "源文件": j.source,
-                "输出文件": j.output,
-                "相对路径": j.relative,
-                "页数": j.page_count,
-                "目录条目数": j.toc_count,
-                "目录条目阈值": j.toc_threshold,
-                "清理附件数量": j.attachments_removed,
-                "需要处理": j.needs_process,
-                "错误": j.error,
-                "中间件目录": j.work_dir,
-            }
-            for j in jobs
-        ]
-        manifest_path.write_text(
-            json.dumps(
-                {
-                    "created_at": datetime.now().isoformat(timespec="seconds"),
-                    "root": str(out_root),
-                    "elapsed_seconds": round(elapsed_seconds, 1) if elapsed_seconds is not None else None,
-                    "elapsed_hms": format_elapsed(elapsed_seconds) if elapsed_seconds is not None else None,
-                    "jobs": [asdict(j) for j in jobs],
-                    "创建时间": datetime.now().isoformat(timespec="seconds"),
-                    "任务": task_name,
-                    "输出根目录": str(out_root),
-                    "文件总数": len(jobs),
-                    "需要处理数量": needs_process,
-                    "无需处理数量": no_need_process,
-                    "清理附件数量": attachments_removed,
-                    "总耗时秒数": round(elapsed_seconds, 1) if elapsed_seconds is not None else None,
-                    "总耗时": format_elapsed(elapsed_seconds) if elapsed_seconds is not None else None,
-                    "文件明细": chinese_jobs,
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
 
     def start_recall(self) -> None:
         out_root = Path(self.out_dir_var.get().strip()) if self.out_dir_var.get().strip() else None
@@ -941,136 +666,3 @@ class App(tk.Tk):
         self.status_var.set("失败")
         self.append_log(f"[错误] {err}")
         messagebox.showerror("运行失败", err)
-
-
-class _SimpleVar:
-    def __init__(self, value: object = "") -> None:
-        self._value = value
-
-    def get(self) -> object:
-        return self._value
-
-
-class _HeadlessApp(App):
-    def __init__(self, cfg: dict[str, object], retain_intermediates: bool = True, force_rebuild: bool = False) -> None:
-        self.stop_event = threading.Event()
-        self.api_base_var = _SimpleVar(str(cfg.get("api_base", "https://dashscope.aliyuncs.com/compatible-mode/v1")))
-        self.api_key_var = _SimpleVar(str(cfg.get("api_key", "")))
-        self.model_var = _SimpleVar(str(cfg.get("model", "qwen3-vl-plus")))
-        self.content_api_base_var = _SimpleVar(
-            str(cfg.get("content_api_base", cfg.get("api_base", "https://dashscope.aliyuncs.com/compatible-mode/v1")))
-        )
-        self.content_api_key_var = _SimpleVar(str(cfg.get("content_api_key", cfg.get("api_key", ""))))
-        self.content_model_var = _SimpleVar(str(cfg.get("content_model", "qwen3.7-flash")))
-        self._timeout = int(cfg.get("llm_timeout_sec", 900) or 900)
-        self._max_workers = int(cfg.get("max_workers", 16) or 16)
-        self._global_concurrency = int(cfg.get("global_concurrency", 32) or 32)
-        self._active_books = 1
-        self.retain_intermediates_var = _SimpleVar(retain_intermediates)
-        self.force_rebuild_toc_var = _SimpleVar(force_rebuild)
-
-    def _llm_timeout_sec(self) -> int:
-        return self._timeout
-
-    def append_log(self, msg: str) -> None:
-        print(msg, flush=True)
-
-    def after(self, _delay: int, fn: Callable[..., object], *args: object) -> None:
-        fn(*args)
-
-
-def _run_cli(args: argparse.Namespace) -> int:
-    input_path = Path(args.input).resolve()
-    out_root = Path(args.output).resolve()
-    out_root.mkdir(parents=True, exist_ok=True)
-
-    triage_only = bool(getattr(args, "triage_only", False))
-    if args.config:
-        cfg_path = Path(args.config).resolve()
-        if not cfg_path.exists():
-            print(f"[错误] 配置文件不存在: {cfg_path}", file=sys.stderr)
-            return 2
-        cfg: dict[str, object] = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
-    else:
-        cfg = load_api_config_from_2json()
-        for cand in (Path(__file__).with_name("llm.json"), Path.cwd() / "llm.json"):
-            if cand.exists():
-                raw = json.loads(cand.read_text(encoding="utf-8-sig"))
-                for k in ("content_api_base", "content_api_key", "content_model"):
-                    if isinstance(raw.get(k), str) and raw[k].strip():
-                        cfg.setdefault(k, raw[k].strip())
-                break
-
-    if not triage_only and not str(cfg.get("api_key", "")).strip():
-        print("[错误] 未找到有效的 api_key，请通过 --config 指定 llm.json 或在工作目录放置 llm.json", file=sys.stderr)
-        return 2
-
-    if input_path.is_file() and input_path.suffix.lower() == ".pdf":
-        pdfs = [input_path]
-        base_dir = input_path.parent
-    elif input_path.is_dir():
-        pdfs = sorted(input_path.rglob("*.pdf"))
-        base_dir = input_path
-    else:
-        print(f"[错误] 无效的输入路径: {input_path}", file=sys.stderr)
-        return 2
-
-    if not pdfs:
-        print(f"[提示] 未找到任何 PDF 文件: {input_path}")
-        return 0
-
-    retain = not args.no_keep_intermediates
-    runner = _HeadlessApp(cfg, retain_intermediates=retain, force_rebuild=args.force)
-
-    targets = [
-        (pdf, str(pdf.relative_to(base_dir)), output_pdf_path(out_root, str(pdf.relative_to(base_dir))), book_work_dir(out_root, str(pdf.relative_to(base_dir))))
-        for pdf in pdfs
-    ]
-
-    jobs = run_batch(
-        targets,
-        call_llm_factory=lambda wd: runner._make_llm_callers(wd)[0],
-        call_content_llm_factory=lambda wd: runner._make_llm_callers(wd)[1],
-        force=bool(args.force),
-        toc_range_mode=str(runner.__dict__.get("_toc_range_mode", "auto") or "auto"),
-        triage_only=triage_only,
-        retain_intermediates=retain,
-        max_workers=max(1, int(runner.__dict__.get("_global_concurrency", 32) or 32)),
-        clean_attachments=False,
-        logger=lambda msg: print(msg, flush=True),
-        on_book_start=lambda idx, total, pdf: print(f"\n[{idx}/{total}] 处理: {pdf.name}", flush=True),
-        on_book_skip=lambda _i, _t, pdf, spec: print(f"[跳过] {pdf.name}: {spec.reason}，如需重做请加 --force", flush=True),
-        on_book_done=lambda _i, _t, pdf, out_pdf, summary, sec: print(
-            f"[成功] {pdf.name}" + ("" if triage_only else f" -> {out_pdf}") + f" ({summary}, {sec:.1f}s)",
-            flush=True,
-        ),
-        on_book_fail=lambda _i, _t, pdf, exc: print(f"[失败] {pdf.name}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True),
-    )
-    failed = sum(1 for j in jobs if j.status == "failed")
-    return 1 if failed else 0
-
-
-def main(argv: list[str] | None = None) -> None:
-    ensure_utf8_runtime()
-    parser = argparse.ArgumentParser(
-        prog="python -m pdf_toc_cloud",
-        description="PDF 目录两阶段识别工具（不传参数时启动图形界面，传入 --input/--output 时以无界面命令行模式运行）",
-    )
-    parser.add_argument("--input", "-i", help="单本 PDF 路径或待处理 PDF 根目录（CLI 模式）")
-    parser.add_argument("--output", "-o", help="输出根目录（CLI 模式必填）")
-    parser.add_argument("--config", "-c", help="llm.json 配置文件路径（默认读取当前目录或包目录的 llm.json）")
-    parser.add_argument("--force", action="store_true", help="强制清除已有目录并重新识别")
-    parser.add_argument("--triage-only", action="store_true", help="仅运行阶段一（安全预检与 BookSpec 输出，0 大模型调用）")
-    parser.add_argument("--no-keep-intermediates", action="store_true", help="处理完成后不保留 .work_* 中间件目录")
-    args = parser.parse_args(argv)
-
-    if args.input:
-        if not args.output:
-            parser.error("CLI 模式下必须同时指定 --output / -o")
-        sys.exit(_run_cli(args))
-
-    App().mainloop()
-
-
-if __name__ == "__main__":
-    main()

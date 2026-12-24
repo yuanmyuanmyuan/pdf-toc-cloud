@@ -1,18 +1,22 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Callable
 
-from pdf_toc_cloud.attachments import pdf_page_count, toc_item_stats
-from pdf_toc_cloud.cloud_locator import build_cloud_page_map
-from pdf_toc_cloud.models import BookSpec, RenderProfile, VolumeSpec
-from pdf_toc_cloud.pdf_normalizer import (
+try:
+    import pymupdf as fitz
+except ImportError:
+    import fitz  # type: ignore[no-redef]
+
+from pdf_toc_cloud.core.models import BookSpec, RenderProfile, VolumeSpec
+from pdf_toc_cloud.entry.attachments import toc_item_stats_doc
+from pdf_toc_cloud.entry.pdf_normalizer import (
     TARGET_TOC_LONG_SIDE,
-    check_pdf_safety,
-    detect_2up_spread_pdf,
-    detect_vertical_text_pdf,
+    check_pdf_safety_doc,
+    detect_2up_spread_doc,
+    detect_vertical_text_doc,
 )
+from pdf_toc_cloud.processing.cloud_locator import build_cloud_page_map
 
 
 Logger = Callable[[str], None]
@@ -22,6 +26,20 @@ LlmCallable = Callable[[str, str, list[Path]], str]
 
 def default_toc_threshold(total_pages: int) -> int:
     return 10 if total_pages < 200 else 20
+
+
+def should_process_toc(
+    page_count: int,
+    toc_count: int,
+    numeric_toc_count: int = 0,
+    toc_threshold: int | None = None,
+) -> tuple[bool, str, int]:
+    threshold = toc_threshold if toc_threshold is not None else default_toc_threshold(page_count)
+    if toc_count <= 0:
+        return True, "no_toc", threshold
+    if numeric_toc_count >= threshold and numeric_toc_count / max(1, toc_count) >= 0.8:
+        return True, "toc_mostly_numeric", threshold
+    return False, "ok", threshold
 
 
 def run_triage(
@@ -54,37 +72,38 @@ def run_triage(
         spec.save(spec_path)
         return spec
 
-    total_pages = pdf_page_count(pdf_path)
-    threshold = toc_threshold if toc_threshold is not None else default_toc_threshold(total_pages)
-    toc_count, numeric_toc_count = toc_item_stats(pdf_path)
-
-    mostly_numeric = numeric_toc_count >= threshold and numeric_toc_count / max(1, toc_count) >= 0.8
-    if not force and toc_count > 0 and not mostly_numeric:
-        spec = BookSpec(
-            pdf_path=str(pdf_path),
-            total_pages=total_pages,
-            status="SKIP",
-            reason=f"已有正常目录({toc_count}条)",
-            render_profile=render_profile,
-            toc_count=toc_count,
-            numeric_toc_count=numeric_toc_count,
-            toc_threshold=threshold,
+    with fitz.open(pdf_path) as doc:
+        total_pages = int(doc.page_count)
+        toc_count, numeric_toc_count = toc_item_stats_doc(doc)
+        needs_process, _reason, threshold = should_process_toc(
+            total_pages, toc_count, numeric_toc_count, toc_threshold=toc_threshold
         )
-        spec.save(spec_path)
-        return spec
+        if not force and not needs_process:
+            spec = BookSpec(
+                pdf_path=str(pdf_path),
+                total_pages=total_pages,
+                status="SKIP",
+                reason=f"已有正常目录({toc_count}条)",
+                render_profile=render_profile,
+                toc_count=toc_count,
+                numeric_toc_count=numeric_toc_count,
+                toc_threshold=threshold,
+            )
+            spec.save(spec_path)
+            return spec
 
-    if total_pages < 7:
-        return _reject("PDF页数过少(<7页)", total_pages, toc_count, numeric_toc_count, threshold)
+        if total_pages < 7:
+            return _reject("PDF页数过少(<7页)", total_pages, toc_count, numeric_toc_count, threshold)
 
-    ok_safe, safe_reason, _ = check_pdf_safety(pdf_path)
-    if not ok_safe:
-        return _reject(f"安全保险拦截: {safe_reason}", total_pages, toc_count, numeric_toc_count, threshold)
+        ok_safe, safe_reason, _ = check_pdf_safety_doc(doc)
+        if not ok_safe:
+            return _reject(f"安全保险拦截: {safe_reason}", total_pages, toc_count, numeric_toc_count, threshold)
 
-    if detect_vertical_text_pdf(pdf_path):
-        return _reject("入口预检拦截: 暂不支持竖排排版书籍", total_pages, toc_count, numeric_toc_count, threshold)
+        if detect_vertical_text_doc(doc):
+            return _reject("入口预检拦截: 暂不支持竖排排版书籍", total_pages, toc_count, numeric_toc_count, threshold)
 
-    if detect_2up_spread_pdf(pdf_path):
-        return _reject("入口预检拦截: 暂不支持双排宽页扫描书籍", total_pages, toc_count, numeric_toc_count, threshold)
+        if detect_2up_spread_doc(doc):
+            return _reject("入口预检拦截: 暂不支持双排宽页扫描书籍", total_pages, toc_count, numeric_toc_count, threshold)
 
     if should_stop and should_stop():
         raise RuntimeError("用户请求停止")
@@ -108,7 +127,7 @@ def run_triage(
         return spec
 
     try:
-        pm_path, body_start, default_offset = build_cloud_page_map(
+        pm_data, body_start, default_offset = build_cloud_page_map(
             pdf_path=pdf_path,
             total_pages=total_pages,
             out_dir=work_dir,
@@ -118,7 +137,6 @@ def run_triage(
     except Exception as exc:
         return _reject(str(exc), total_pages, toc_count, numeric_toc_count, threshold)
 
-    pm_data = json.loads(pm_path.read_text(encoding="utf-8"))
     vol = VolumeSpec(
         volume_index=1,
         toc_start=1,
@@ -127,16 +145,17 @@ def run_triage(
         body_end=total_pages,
         anchor_offset=default_offset,
     )
+    is_multi = any(g.get("kind") == "next_volume_front" for g in (pm_data.get("gaps") or []))
     spec = BookSpec(
         pdf_path=str(pdf_path),
         total_pages=total_pages,
         status="PASS",
         reason=f"云端锚点建模完成(body_start={body_start}, offset={default_offset})",
-        is_multivolume=False,
+        is_multivolume=is_multi,
         learned_slots=("CLOUD",),
         render_profile=render_profile,
         volumes=[vol],
-        page_map_file=pm_path.name,
+        page_map_file="",
         page_map_data=pm_data,
         toc_count=toc_count,
         numeric_toc_count=numeric_toc_count,

@@ -13,6 +13,9 @@ venv_*/
 # Local API secrets & GUI configs (NEVER commit)
 llm.json
 llm_*.json
+**/llm.json
+**/llm_*.json
+**/llm_data/
 reorganize_toc_two_stage/llm.json
 reorganize_toc_two_stage/llm_*.json
 gui_config.json
