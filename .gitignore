@@ -25,6 +25,7 @@ gui_config.json
 
 # Runtime working directories & PDF artifacts
 .work_*/
+.preview_local/
 *.pdf
 *.toc_summary.md
 llm_trace.md

@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PDF TOC Cloud — 智能目录工作台</title>
+  <link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">TOC</div>
+        <div class="brand-text">
+          <h1>PDF TOC Cloud</h1>
+          <span class="subtitle">云端两阶段目录识别工作台</span>
+        </div>
+      </div>
+
+      <div class="topbar-meta">
+        <span id="model-badge" class="pill pill-neutral" title="当前一阶段模型">模型: --</span>
+        <span id="run-status-pill" class="pill pill-idle">就绪</span>
+        <button id="btn-open-config" class="btn btn-secondary" type="button">模型配置</button>
+      </div>
+    </header>
+
+    <!-- Main Control Card -->
+    <section class="card control-card">
+      <div class="control-grid">
+        <div class="field-group">
+          <div class="field-header">
+            <label>输入来源</label>
+            <div class="segmented" role="group" aria-label="输入模式">
+              <button type="button" class="seg-btn active" data-input-mode="pdf">单个 PDF</button>
+              <button type="button" class="seg-btn" data-input-mode="dir">整个目录</button>
+            </div>
+          </div>
+          <div class="input-row">
+            <input id="input-path" type="text" placeholder="选择或粘贴 PDF 文件路径..." autocomplete="off" />
+            <button id="btn-pick-input" class="btn btn-ghost" type="button">浏览</button>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <div class="field-header">
+            <label for="out-dir">输出根目录</label>
+            <button id="btn-open-out-dir" class="link-btn" type="button">打开输出目录</button>
+          </div>
+          <div class="input-row">
+            <input id="out-dir" type="text" placeholder="选择或粘贴输出根目录..." autocomplete="off" />
+            <button id="btn-pick-out" class="btn btn-ghost" type="button">浏览</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="control-footer">
+        <div class="options-row">
+          <label class="select-inline">
+            <span>S2 审查</span>
+            <select id="opt-s2-mode">
+              <option value="off">off（跳过）</option>
+              <option value="auto">auto（按需）</option>
+              <option value="always">always（必跑）</option>
+            </select>
+          </label>
+          <label class="check-inline">
+            <input id="opt-force" type="checkbox" />
+            <span>强制重做</span>
+          </label>
+          <label class="check-inline">
+            <input id="opt-retain" type="checkbox" checked />
+            <span>保留中间件</span>
+          </label>
+          <label class="check-inline">
+            <input id="opt-clean-attach" type="checkbox" />
+            <span>清理附件</span>
+          </label>
+        </div>
+
+        <div class="actions-row">
+          <button id="btn-preprocess" class="btn btn-secondary" type="button">仅预处理</button>
+          <button id="btn-start" class="btn btn-primary" type="button">开始处理</button>
+          <button id="btn-stop" class="btn btn-danger" type="button" disabled>停止</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Summary Strip -->
+    <section class="summary-strip">
+      <div class="kpi-list">
+        <div class="kpi"><span class="kpi-label">总计</span><strong id="kpi-total" class="mono">0</strong></div>
+        <div class="kpi kpi-ok"><span class="kpi-label">已完成</span><strong id="kpi-done" class="mono">0</strong></div>
+        <div class="kpi kpi-skip"><span class="kpi-label">跳过</span><strong id="kpi-skip" class="mono">0</strong></div>
+        <div class="kpi kpi-fail"><span class="kpi-label">失败</span><strong id="kpi-fail" class="mono">0</strong></div>
+      </div>
+      <div class="progress-wrap">
+        <div class="progress-track">
+          <div id="progress-fill" class="progress-fill" style="width: 0%"></div>
+        </div>
+        <span id="elapsed-clock" class="mono elapsed-text">00:00</span>
+      </div>
+    </section>
+
+    <!-- Split Workspace: Task List + Book Inspector -->
+    <main class="workspace">
+      <!-- Left: Batch Table + Retained History -->
+      <section class="card pane-left">
+        <div class="pane-header">
+          <h2>任务列表</h2>
+          <span id="task-hint" class="muted">点击任意书籍查看目录树与分阶段耗时</span>
+        </div>
+        <div class="left-scroll">
+          <div class="task-section">
+            <div class="task-section-header">
+              <div class="task-section-title">
+                <span>当前任务</span>
+                <span id="current-count" class="badge-soft mono">0</span>
+              </div>
+            </div>
+            <table class="task-table">
+              <thead>
+                <tr>
+                  <th class="col-idx">#</th>
+                  <th>书名</th>
+                  <th class="col-status">状态 / 阶段</th>
+                  <th class="col-num">书签</th>
+                  <th class="col-time">耗时</th>
+                </tr>
+              </thead>
+              <tbody id="books-tbody">
+                <tr class="empty-row">
+                  <td colspan="5">选择 PDF 或目录后点击「开始处理」</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="task-section task-section-history">
+            <div class="task-section-header">
+              <div class="task-section-title">
+                <span>已完成留存</span>
+                <span id="history-count" class="badge-soft mono">0</span>
+              </div>
+              <button id="btn-clear-history" class="btn btn-xs btn-ghost hidden" type="button">清空留存</button>
+            </div>
+            <table class="task-table">
+              <thead>
+                <tr>
+                  <th class="col-idx">时间</th>
+                  <th>书名</th>
+                  <th class="col-status">状态</th>
+                  <th class="col-num">书签</th>
+                  <th class="col-time">耗时</th>
+                </tr>
+              </thead>
+              <tbody id="history-tbody">
+                <tr class="empty-row">
+                  <td colspan="5">暂无已留存的处理记录</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right: Book Inspector (Read-only) -->
+      <section class="card pane-right">
+        <div class="pane-header">
+          <h2 id="inspector-title">书籍详情</h2>
+          <div class="inspector-actions">
+            <button id="btn-open-book-pdf" class="btn btn-xs btn-ghost" type="button" disabled>打开 PDF</button>
+            <button id="btn-open-book-work" class="btn btn-xs btn-ghost" type="button" disabled>附件目录</button>
+          </div>
+        </div>
+
+        <div id="inspector-empty" class="inspector-empty">
+          <p>选择左侧任务行，即可在此预览：</p>
+          <ul>
+            <li>各阶段精确耗时分布（triage / grid / S1 / apply）</li>
+            <li>生成的树状目录与对应页码（只读预览）</li>
+          </ul>
+        </div>
+
+        <div id="inspector-body" class="inspector-body hidden">
+          <div id="inspector-meta" class="meta-chips"></div>
+
+          <div class="inspector-section">
+            <div class="section-title-row">
+              <h3>分阶段耗时</h3>
+              <span id="timing-total-label" class="mono muted"></span>
+            </div>
+            <div id="timing-bars" class="timing-bars"></div>
+          </div>
+
+          <div class="inspector-section toc-section">
+            <div class="section-title-row">
+              <h3>目录树预览 <span id="toc-count-badge" class="badge-soft mono">0</span></h3>
+              <input id="toc-filter" class="toc-filter" type="search" placeholder="筛选目录标题..." />
+            </div>
+            <div id="toc-tree" class="toc-tree"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Collapsible Log Panel -->
+    <section class="card log-panel">
+      <div class="log-header" id="log-toggle">
+        <div class="log-header-left">
+          <span id="log-chevron" class="chevron">▸</span>
+          <span>运行日志</span>
+          <span id="log-count" class="badge-soft mono">0</span>
+        </div>
+        <div class="log-header-right">
+          <label class="check-inline" onclick="event.stopPropagation()">
+            <input id="opt-autoscroll" type="checkbox" checked />
+            <span>自动滚动</span>
+          </label>
+          <button id="btn-clear-logs" class="btn btn-xs btn-ghost" type="button" onclick="event.stopPropagation()">清空显示</button>
+        </div>
+      </div>
+      <pre id="log-output" class="log-output hidden"></pre>
+    </section>
+  </div>
+
+  <!-- Slide-over Config Drawer -->
+  <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+  <aside id="config-drawer" class="drawer hidden" aria-label="模型与 API 配置">
+    <div class="drawer-header">
+      <h2>模型与 API 配置</h2>
+      <button id="btn-close-config" class="btn btn-xs btn-ghost" type="button">关闭</button>
+    </div>
+
+    <div class="drawer-body">
+      <div class="drawer-section">
+        <h3>配置预设（core/llm_data）</h3>
+        <div class="input-row">
+          <select id="cfg-preset-select"></select>
+          <button id="btn-load-preset" class="btn btn-secondary" type="button">加载覆盖</button>
+        </div>
+        <div class="input-row" style="margin-top: 8px;">
+          <input id="cfg-preset-name" type="text" placeholder="另存为预设名称（如 qwen35）" />
+          <button id="btn-save-preset" class="btn btn-ghost" type="button">存为预设</button>
+        </div>
+        <p class="help-text">加载预设会自动备份当前 <code>core/llm.json</code> 到 <code>backup_llm.json</code>。</p>
+      </div>
+
+      <div class="drawer-section">
+        <h3>一阶段（视觉定位 + 目录提取）</h3>
+        <label class="form-field">
+          <span>API 地址</span>
+          <input id="cfg-api-base" type="text" />
+        </label>
+        <label class="form-field">
+          <span>API 密钥</span>
+          <div class="input-row">
+            <input id="cfg-api-key" type="password" autocomplete="off" />
+            <button class="btn btn-xs btn-ghost toggle-secret" data-target="cfg-api-key" type="button">显示</button>
+          </div>
+        </label>
+        <div class="two-col">
+          <label class="form-field">
+            <span>识别模型</span>
+            <input id="cfg-model" type="text" />
+          </label>
+          <label class="form-field">
+            <span>全局并发</span>
+            <input id="cfg-concurrency" type="number" min="1" max="128" />
+          </label>
+        </div>
+        <div class="two-col">
+          <label class="form-field">
+            <span>读取超时（秒）</span>
+            <input id="cfg-timeout" type="number" min="10" max="3600" />
+          </label>
+          <label class="form-field">
+            <span>S2 审查默认模式</span>
+            <select id="cfg-s2-mode">
+              <option value="off">off</option>
+              <option value="auto">auto</option>
+              <option value="always">always</option>
+            </select>
+          </label>
+        </div>
+      </div>
+
+      <div class="drawer-section">
+        <h3>二阶段（目录审查，可选）</h3>
+        <label class="form-field">
+          <span>二阶段 API 地址</span>
+          <input id="cfg-content-api-base" type="text" />
+        </label>
+        <label class="form-field">
+          <span>二阶段 API 密钥</span>
+          <div class="input-row">
+            <input id="cfg-content-api-key" type="password" autocomplete="off" />
+            <button class="btn btn-xs btn-ghost toggle-secret" data-target="cfg-content-api-key" type="button">显示</button>
+          </div>
+        </label>
+        <label class="form-field">
+          <span>二阶段模型</span>
+          <input id="cfg-content-model" type="text" />
+        </label>
+      </div>
+    </div>
+
+    <div class="drawer-footer">
+      <button id="btn-save-config" class="btn btn-primary" type="button">保存到 core/llm.json</button>
+    </div>
+  </aside>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

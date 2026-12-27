@@ -113,6 +113,9 @@ def run_pipeline(
         log(f"[目录范围] 直通模式 (direct): pages={vol.toc_start}-{vol.toc_end}")
     else:
         gaps = extract_physical_gaps(spans, spec.total_pages) or [(1, max(1, vol.body_start - 1))]
+        if spans:
+            last_span_end = spans[-1].phys_end
+            gaps = [g for g in gaps if g[0] <= last_span_end] or gaps
         with stage_timer.stage("grid_locate"):
             toc_pages, toc_ranges = locate_toc_pages_across_gaps(
                 pdf_path=pdf_path,

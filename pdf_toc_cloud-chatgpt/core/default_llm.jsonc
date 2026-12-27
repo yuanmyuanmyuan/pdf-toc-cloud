@@ -1,0 +1,19 @@
+// 示范模板（不会被程序读取；实际配置请放在同目录 llm.json，缺失字段自动取 frontend/config.py 默认值）
+{
+  // 一阶段视觉模型（VLM）：锚点页码识别、3x3 网格定位、S1 目录切片提取
+  "api_base": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+  "api_key": "sk-your-vlm-api-key",
+  "model": "qwen3-vl-plus",
+
+  // 二阶段文本模型（S2 审查）：单 API 场景与一阶段保持一致即可
+  "content_api_base": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+  "content_api_key": "sk-your-text-api-key",
+  "content_model": "qwen3.7-flash",
+
+  // 流程控制
+  "s2_mode": "auto",            // "auto"(本地体检按需触发) | "off"(跳过S2) | "always"(必跑S2)
+  "toc_range_mode": "auto",     // "auto"(3x3网格定位) | "direct"(直通全前置页)
+  "global_concurrency": 32,     // S1 切片并发上限（正整数）
+  "llm_timeout_sec": 900,       // 单次请求读取超时（秒，正整数）
+  "retain_intermediates": true  // true(保留附件与成品备份) | false(完成后清理附件)
+}

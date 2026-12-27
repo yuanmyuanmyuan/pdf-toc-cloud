@@ -19,9 +19,15 @@ def main(argv: list[str] | None = None) -> None:
             parser.error("CLI 模式下必须同时指定 --output / -o")
         sys.exit(run_cli(args))
 
-    from pdf_toc_cloud.frontend.gui import App
+    from pdf_toc_cloud.frontend.web_app import launch_web_ui
 
-    App().mainloop()
+    sys.exit(
+        launch_web_ui(
+            browser_only=bool(args.browser),
+            no_open=bool(args.no_open),
+            port=int(args.port or 0),
+        )
+    )
 
 
 if __name__ == "__main__":

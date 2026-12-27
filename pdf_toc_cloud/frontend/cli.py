@@ -56,6 +56,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--triage-only", action="store_true", help="仅运行阶段一（安全预检与 BookSpec 输出，0 大模型调用）")
     parser.add_argument("--s2-mode", choices=VALID_S2_MODES, help="二阶段审查模式：off（跳过）、auto（按需）、always（必跑）")
     parser.add_argument("--no-keep-intermediates", action="store_true", help="处理完成后不保留附件中间件目录")
+    parser.add_argument("--browser", action="store_true", help="在系统浏览器中打开新版 Web 界面")
+    parser.add_argument("--no-open", action="store_true", help="仅启动本地 Web 服务不自动打开窗口（适合无桌面/SSH 远程）")
+    parser.add_argument("--port", type=int, default=0, help="Web 界面监听端口，默认自动分配")
     return parser
 
 
