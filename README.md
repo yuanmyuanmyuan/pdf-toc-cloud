@@ -171,6 +171,12 @@ pdf-toc-cloud/
 └── requirements.txt          # 仅 PyMuPDF + Pillow + requests
 ```
 
+## 贡献者（Contributors）
+
+- **[yuanmyuanmyuan](https://github.com/yuanmyuanmyuan)** — 项目发起人、需求设计与架构决策
+- **Antigravity (Google DeepMind)** — 跨平台 WebView 前端、双线自动路由架构重构、边缘能量拆栏与文件安全加固、三端自动构建发布
+- **ChatGPT (OpenAI)** — 多区间页码骨架、双候选目录定位、整页目录树拓扑对齐等核心算法探索与原型实现
+
 ## License
 
 MIT License
