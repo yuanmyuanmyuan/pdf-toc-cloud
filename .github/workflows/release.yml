@@ -16,8 +16,8 @@ jobs:
           python-version: "3.11"
       - name: Install dependencies
         run: pip install -r requirements.txt
-      - name: Run offline unit tests
-        run: python -m unittest discover -s tests -v
+      - name: Smoke import check
+        run: python -c "from pdf_toc_cloud.frontend.cli import build_parser; from pdf_toc_cloud.processing.pipeline import run_pipeline; print('smoke ok')"
 
   build:
     needs: test

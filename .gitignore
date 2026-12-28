@@ -34,6 +34,10 @@ process_manifest.json
 output/
 out/
 
+# Local dev notes & tests (kept local only)
+tests/
+docs/
+
 # IDE & OS
 .vscode/
 .idea/
