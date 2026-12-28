@@ -440,7 +440,7 @@ def merge_ranges(ranges) -> list[list[int]]:
 
 def _sample_gap_points(start: int, end: int) -> list[int]:
     length = end - start + 1
-    if length <= 2:
+    if length <= 6:
         return list(range(start, end + 1))
     step = 2 if length <= 24 else (3 if length <= 48 else max(4, min(8, length // 12)))
     return sorted({start, end, *range(start, end + 1, step)})
@@ -504,14 +504,20 @@ def locate_toc_pages_across_gaps(
     *,
     max_pages_per_call: int = 45,
     max_workers: int = 32,
+    known_toc_pages: set[int] | list[int] | None = None,
 ) -> tuple[list[int], list[list[int]]]:
-    """One-round interpolated sampling across candidate intervals; keep full-hit and half-hit sub-intervals (with infill fallback if round 1 misses a 1-page TOC)."""
+    """One-round interpolated sampling across candidate intervals; keep full-hit and half-hit sub-intervals (reusing known_toc_pages)."""
     del max_pages_per_call
     valid_gaps = [(g_start, g_end) for g_start, g_end in gaps if g_end >= g_start]
+    known = {
+        int(p)
+        for p in (known_toc_pages or ())
+        if any(g_start <= int(p) <= g_end for g_start, g_end in valid_gaps)
+    }
     gap_samples: list[list[int]] = []
     all_pages_set: set[int] = set()
     for g_start, g_end in valid_gaps:
-        pts = _sample_gap_points(g_start, g_end)
+        pts = sorted({*_sample_gap_points(g_start, g_end), *(p for p in known if g_start <= p <= g_end)})
         gap_samples.append(pts)
         all_pages_set.update(pts)
 
@@ -565,7 +571,10 @@ def locate_toc_pages_across_gaps(
                     ranges_out.append((a + 1, b))
         return ranges_out
 
-    is_toc = _run_sample_round(sorted(all_pages_set), "目录抽样定位")
+    is_toc: dict[int, bool] = {p: True for p in known}
+    to_query = sorted(all_pages_set - known)
+    if to_query:
+        is_toc.update(_run_sample_round(to_query, "目录抽样定位"))
     kept = _bracket_hits(gap_samples, is_toc)
 
     if not kept:
