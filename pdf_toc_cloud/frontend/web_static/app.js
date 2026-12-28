@@ -2,12 +2,16 @@
   "use strict";
 
   const STAGE_LABELS = {
-    triage: "页码映射",
-    grid_locate: "网格定位",
-    render_slice: "渲染切片",
-    s1_extract: "S1 目录提取",
-    s2_review: "S2 审查",
-    pre_normalize: "规整",
+    triage: "本地预检",
+    route_probe: "自动探针",
+    simple_probe: "偏移采样",
+    complex_skeleton: "多区间骨架",
+    grid_locate: "目录定位",
+    render_slice: "长图切片",
+    render_pages: "渲染目录页",
+    s1_extract: "切片并发提取",
+    pre_normalize: "本地规整",
+    page_tree: "整页目录提取",
     apply_toc: "写入书签",
     clean_attachments: "清理附件",
     total: "总计",
@@ -71,7 +75,6 @@
   function applyConfigToUI(cfgBundle) {
     const cfg = cfgBundle.config || {};
     $("model-badge").textContent = `模型: ${cfg.model || "--"}`;
-    $("opt-s2-mode").value = cfg.s2_mode || "auto";
     $("opt-retain").checked = cfg.retain_intermediates !== false;
 
     $("cfg-api-base").value = cfg.api_base || "";
@@ -79,10 +82,6 @@
     $("cfg-model").value = cfg.model || "";
     $("cfg-concurrency").value = cfg.global_concurrency || 32;
     $("cfg-timeout").value = cfg.llm_timeout_sec || 900;
-    $("cfg-s2-mode").value = cfg.s2_mode || "auto";
-    $("cfg-content-api-base").value = cfg.content_api_base || "";
-    $("cfg-content-api-key").value = cfg.content_api_key || "";
-    $("cfg-content-model").value = cfg.content_model || "";
 
     const sel = $("cfg-preset-select");
     sel.innerHTML = "";
@@ -109,10 +108,7 @@
       model: $("cfg-model").value.trim(),
       global_concurrency: Number($("cfg-concurrency").value) || 32,
       llm_timeout_sec: Number($("cfg-timeout").value) || 900,
-      s2_mode: $("cfg-s2-mode").value,
-      content_api_base: $("cfg-content-api-base").value.trim(),
-      content_api_key: $("cfg-content-api-key").value.trim(),
-      content_model: $("cfg-content-model").value.trim(),
+      pipeline_mode: $("opt-pipeline-mode").value,
       retain_intermediates: $("opt-retain").checked,
     };
   }
@@ -138,6 +134,10 @@
     $("btn-start").disabled = running;
     $("btn-preprocess").disabled = running;
     $("btn-stop").disabled = !running;
+    const retryBtn = $("btn-retry-complex");
+    if (retryBtn) {
+      retryBtn.disabled = running || state.selectedBookId === null;
+    }
 
     const stats = snap.stats || { total: 0, processed: 0, skipped: 0, failed: 0 };
     $("kpi-total").textContent = stats.total;
@@ -267,10 +267,16 @@
     $("inspector-empty").classList.add("hidden");
     $("inspector-body").classList.remove("hidden");
 
+    const retryBtn = $("btn-retry-complex");
     const pdfBtn = $("btn-open-book-pdf");
     const workBtn = $("btn-open-book-work");
     const pdfPath = detail.open_pdf_path || book.output || "";
     const workPath = detail.open_work_dir || "";
+    const running = Boolean(state.snapshot && state.snapshot.running);
+    if (retryBtn) {
+      retryBtn.disabled = running || !book.id || !book.source;
+      retryBtn.dataset.bookId = String(book.id || "");
+    }
     pdfBtn.disabled = !pdfPath;
     workBtn.disabled = !workPath;
     pdfBtn.dataset.path = pdfPath;
@@ -280,20 +286,55 @@
     const metaEl = $("inspector-meta");
     metaEl.innerHTML = "";
     const chips = [];
+    if (detail.route === "simple") chips.push("路线: 简单线");
+    else if (detail.route === "complex") chips.push("路线: 复杂线");
+    if (detail.route_reason) chips.push(detail.route_reason);
     if (detail.toc_source === "source") chips.push("来源: 原书自带目录");
     if (detail.total_pages) chips.push(`总页数: ${detail.total_pages}`);
-    if (detail.offset !== null && detail.offset !== undefined) chips.push(`首段偏移: ${detail.offset}`);
+    if (detail.offset !== null && detail.offset !== undefined) chips.push(`偏移: ${detail.offset}`);
     if (detail.toc_ranges && detail.toc_ranges.length) {
       const rng = detail.toc_ranges.map((r) => `${r[0]}-${r[1]}`).join(", ");
       chips.push(`目录页: ${rng}`);
     }
-    if (detail.review_status) chips.push(`S2: ${detail.review_status}`);
     chips.forEach((text) => {
       const span = document.createElement("span");
       span.className = "meta-chip mono";
       span.textContent = text;
       metaEl.appendChild(span);
     });
+
+    // Missing-page & unresolved alerts
+    const alertsEl = $("inspector-alerts");
+    alertsEl.innerHTML = "";
+    const alertLines = [];
+    const missingGaps = detail.missing_gaps || [];
+    missingGaps.forEach((g) => {
+      const pr = g.printed_range;
+      const cnt = g.count || 0;
+      if (Array.isArray(pr) && pr.length >= 2) {
+        alertLines.push(`⚠ 检测到原书疑似缺页：印刷第 ${pr[0]}–${pr[1]} 页（共 ${cnt} 页）`);
+      }
+    });
+    const unresolved = detail.unresolved || [];
+    if (unresolved.length) {
+      const preview = unresolved
+        .slice(0, 3)
+        .map((u) => `${u[1]} (p.${u[2]})`)
+        .join("、");
+      const more = unresolved.length > 3 ? ` 等共 ${unresolved.length} 条` : "";
+      alertLines.push(`⚠ 未映射目录（已跳过 ${unresolved.length} 条）：${preview}${more}`);
+    }
+    if (alertLines.length) {
+      alertLines.forEach((line) => {
+        const div = document.createElement("div");
+        div.className = "alert-item";
+        div.textContent = line;
+        alertsEl.appendChild(div);
+      });
+      alertsEl.classList.remove("hidden");
+    } else {
+      alertsEl.classList.add("hidden");
+    }
 
     // Stage timing bars
     const barsEl = $("timing-bars");
@@ -466,6 +507,22 @@
       }
     });
 
+    $("btn-retry-complex").addEventListener("click", async () => {
+      const bookId = Number($("btn-retry-complex").dataset.bookId || 0);
+      if (!bookId) return;
+      try {
+        state.logClearedCount = 0;
+        const snap = await apiJson(`/api/books/${bookId}/retry-complex`, {
+          method: "POST",
+          body: "{}",
+        });
+        renderSnapshot(snap);
+        showToast("已启动复杂版单本重做");
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
     [$("btn-open-book-pdf"), $("btn-open-book-work")].forEach((btn) => {
       btn.addEventListener("click", async () => {
         const path = btn.dataset.path;
@@ -499,8 +556,8 @@
             input_path: $("input-path").value.trim(),
             out_dir: $("out-dir").value.trim(),
             mode,
+            pipeline_mode: $("opt-pipeline-mode").value,
             force: $("opt-force").checked,
-            s2_mode: $("opt-s2-mode").value,
             retain_intermediates: $("opt-retain").checked,
             clean_attachments: $("opt-clean-attach").checked,
           }),

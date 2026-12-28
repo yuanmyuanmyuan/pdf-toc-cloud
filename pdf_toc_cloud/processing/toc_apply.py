@@ -9,11 +9,10 @@ try:
 except ImportError:
     import fitz  # type: ignore[no-redef]
 
-from pdf_toc_cloud.core.models import (
+from ..core.models import (
     extract_spans_from_page_map,
     load_page_map,
     map_toc_items_to_physical,
-    resolve_printed_page,
 )
 
 
@@ -41,16 +40,6 @@ PAGE_TOKEN_WRAPPER_RE = re.compile(
     rf"|【\s*(?P<cbrack>{PAGE_TOKEN_CORE_RE})\s*】"
     rf"|(?P<plain>{PAGE_TOKEN_CORE_RE})"
     rf")$"
-)
-TOC_LINE_RE = re.compile(
-    rf"^(?P<title>.*?)(?:\s*\|\s*|\.{2,}|…+|\s+)"
-    rf"(?P<page>(?:"
-    rf"\(\s*{PAGE_TOKEN_CORE_RE}\s*\)"
-    rf"|\[\s*{PAGE_TOKEN_CORE_RE}\s*\]"
-    rf"|（\s*{PAGE_TOKEN_CORE_RE}\s*）"
-    rf"|【\s*{PAGE_TOKEN_CORE_RE}\s*】"
-    rf"|{PAGE_TOKEN_CORE_RE}"
-    rf")\??)\s*$"
 )
 
 
@@ -107,157 +96,51 @@ def parse_page_token(token: str) -> int | None:
     return chinese_num_to_int(inner)
 
 
-def parse_toc_markdown(toc_md_path: Path) -> list[tuple[int, str, int]]:
-    text = toc_md_path.read_text(encoding="utf-8", errors="ignore")
-    rows: list[dict[str, Any]] = []
-    for line in text.splitlines():
-        raw = line.rstrip("\n")
-        if not raw.strip() or raw.strip().startswith("```"):
-            continue
-        leading = len(raw) - len(raw.lstrip(" "))
-        level = leading // 2 + 1
-        s = raw.strip()
-        s = re.sub(r"^[-*+]\s+", "", s)
-        s = re.sub(r"^\d+\.\s+", "", s)
-
-        m = TOC_LINE_RE.search(s)
-        if not m:
-            title = s.strip(" .-·…|")
-            page = None
-        else:
-            title = m.group("title").strip(" .-·…|")
-            page = parse_page_token(m.group("page"))
-        if not title:
-            continue
-        rows.append({"level": level, "title": title, "page": page})
-
-    items: list[tuple[int, str, int]] = []
-    for i, row in enumerate(rows):
-        page = row["page"]
-        if page is None:
-            for child in rows[i + 1:]:
-                if int(child["level"]) <= int(row["level"]):
-                    break
-                if child["page"] is not None:
-                    page = child["page"]
-                    break
-        if page is None:
-            continue
-        items.append((int(row["level"]), str(row["title"]), int(page)))
-    return items
-
-
-_FIRST_BODY_CHAPTER_RE = re.compile(
-    r"^(?:第\s*[1一]\s*[章篇部卷单元]|(?:Chapter|Part|Unit)\s+(?:1|I|One)\b)",
-    re.I,
-)
-_FRONT_MATTER_TITLE_RE = re.compile(
-    r"(?:前言|序言|自序|译者序|中文版序|原书序|致谢|导言|导读|凡例|序|Preface|Foreword|Acknowledgments?|Prologue)",
-    re.I,
-)
-
-
 def apply_toc(
     pdf_path: Path,
     toc_items: list[tuple[int, str, int]],
     output_pdf: Path,
-    offset: int,
+    offset: int = 0,
     page_map_path: Path | None = None,
     page_map: dict[str, Any] | None = None,
     toc_phys_pages: list[int | None] | None = None,
+    *,
+    is_physical: bool = False,
 ) -> None:
-    resolved_page_map = page_map if page_map is not None else (
-        load_page_map(page_map_path) if page_map_path and page_map_path.exists() else None
+    resolved_page_map = None if is_physical else (
+        page_map if page_map is not None else (
+            load_page_map(page_map_path) if page_map_path and page_map_path.exists() else None
+        )
     )
     spans = extract_spans_from_page_map(resolved_page_map)
-    if spans:
-        body_start_phys = spans[0].phys_start
-    elif resolved_page_map and isinstance(resolved_page_map.get("body_start_physical_page"), int):
-        body_start_phys = int(resolved_page_map["body_start_physical_page"])
-    else:
-        body_start_phys = max(1, int(offset) + 1)
-
-    def _resolve_body_phys(printed_page: int) -> int:
-        resolved = resolve_printed_page(resolved_page_map, int(printed_page)) if resolved_page_map else None
-        if resolved is None:
-            resolved = int(printed_page) + int(offset)
-        return resolved
-
-    first_body_idx: int | None = None
-    first_body_phys: int | None = None
-    for idx, (_lvl, title, printed_page) in enumerate(toc_items):
-        if _FIRST_BODY_CHAPTER_RE.search(title.strip()):
-            first_body_idx = idx
-            first_body_phys = _resolve_body_phys(int(printed_page))
-            break
-
     doc = fitz.open(pdf_path)
     try:
         max_pages = doc.page_count
-        resolved_items: list[tuple[int, str, int]] = []
-        if spans:
-            front_mapped: list[tuple[int, str, int]] = []
-            body_input: list[tuple[int, str, int]] = []
-            body_toc_phys: list[int | None] = []
-            has_phys = toc_phys_pages is not None and len(toc_phys_pages) == len(toc_items)
-            for idx, (level, title, printed_page) in enumerate(toc_items):
-                if (
-                    first_body_idx is not None
-                    and idx < first_body_idx
-                    and _FRONT_MATTER_TITLE_RE.search(title.strip())
-                    and body_start_phys > 1
-                ):
-                    front_phys = min(body_start_phys - 1, max(1, int(printed_page)))
-                    front_mapped.append((int(level), title, front_phys))
-                else:
-                    body_input.append((int(level), title, int(printed_page)))
-                    body_toc_phys.append(toc_phys_pages[idx] if has_phys else None)
-            body_mapped = map_toc_items_to_physical(
-                spans,
-                body_input,
-                total_pages=max_pages,
-                toc_phys_pages=body_toc_phys if has_phys else None,
+        if is_physical:
+            resolved_items = [(level, title, int(page)) for level, title, page in toc_items]
+        elif resolved_page_map is not None:
+            resolved_items = map_toc_items_to_physical(
+                spans, toc_items, total_pages=max_pages, toc_phys_pages=toc_phys_pages,
             )
-            body_iter = iter(body_mapped)
-            front_iter = iter(front_mapped)
-            for idx, (_level, title, _printed_page) in enumerate(toc_items):
-                if (
-                    first_body_idx is not None
-                    and idx < first_body_idx
-                    and _FRONT_MATTER_TITLE_RE.search(title.strip())
-                    and body_start_phys > 1
-                ):
-                    resolved_items.append(next(front_iter))
-                else:
-                    resolved_items.append(next(body_iter))
         else:
-            for idx, (level, title, printed_page) in enumerate(toc_items):
-                physical_page = _resolve_body_phys(int(printed_page))
-                if (
-                    first_body_idx is not None
-                    and first_body_phys is not None
-                    and idx < first_body_idx
-                    and _FRONT_MATTER_TITLE_RE.search(title.strip())
-                    and physical_page >= first_body_phys
-                    and body_start_phys > 1
-                ):
-                    physical_page = min(body_start_phys - 1, max(1, int(printed_page)))
-                resolved_items.append((int(level), title, physical_page))
+            resolved_items = [(level, title, page + offset) for level, title, page in toc_items]
 
         toc_for_pdf: list[list[Any]] = []
         prev_level = 1
         first_item = True
         for level, title, physical_page in resolved_items:
+            if not (1 <= physical_page <= max_pages):
+                continue
             safe_level = max(1, int(level))
             if first_item:
                 safe_level = 1
                 first_item = False
             elif safe_level > prev_level + 1:
                 safe_level = prev_level + 1
-            if not (1 <= physical_page <= max_pages):
-                continue
             toc_for_pdf.append([safe_level, title, physical_page])
             prev_level = safe_level
+        if not toc_for_pdf:
+            raise ValueError("没有可映射的书签")
         doc.set_toc(toc_for_pdf)
         output_pdf.parent.mkdir(parents=True, exist_ok=True)
         doc.save(output_pdf)

@@ -37,5 +37,7 @@ out/
 # IDE & OS
 .vscode/
 .idea/
+.playwright-mcp/
+*.spec
 .DS_Store
 Thumbs.db

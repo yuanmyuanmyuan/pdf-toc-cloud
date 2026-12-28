@@ -8,9 +8,8 @@ from pathlib import Path
 import re
 import unicodedata
 
-from ..core.models import TocEntry
+from ..core.models import TocEntry, resolve_missing_pages_with_phys
 from .llm_client import parse_json_object
-from .toc_recognition import resolve_missing_pages_with_phys
 
 
 PROMPT = """按自然阅读顺序提取本页中的书籍目录条目（含页面顶部无“目录/Contents”标题的目录续页；多栏先读完一栏再读下一栏，合并同一标题的跨行断句）。

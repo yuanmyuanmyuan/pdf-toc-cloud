@@ -18,10 +18,11 @@ from pdf_toc_cloud.frontend.web_state import WebAppController
 class WebFrontendTests(unittest.TestCase):
     def test_cli_web_flags_parse(self) -> None:
         parser = build_parser()
-        args = parser.parse_args(["--browser", "--no-open", "--port", "8765"])
+        args = parser.parse_args(["--browser", "--no-open", "--port", "8765", "--mode", "simple"])
         self.assertTrue(args.browser)
         self.assertTrue(args.no_open)
         self.assertEqual(args.port, 8765)
+        self.assertEqual(args.mode, "simple")
 
     def test_controller_config_presets_and_backup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -42,7 +43,7 @@ class WebFrontendTests(unittest.TestCase):
                         "api_base": "https://example.com/v1",
                         "api_key": "sk-initial-111",
                         "model": "qwen3-vl-plus",
-                        "s2_mode": "off",
+                        "pipeline_mode": "simple",
                         "global_concurrency": 16,
                     }
                 )
@@ -53,7 +54,7 @@ class WebFrontendTests(unittest.TestCase):
                         "api_base": "https://example.com/v1",
                         "api_key": "sk-preset-222",
                         "model": "qwen3.5-397b-a17b",
-                        "s2_mode": "auto",
+                        "pipeline_mode": "auto",
                         "global_concurrency": 32,
                     },
                     preset_name="qwen35",
@@ -157,6 +158,20 @@ class WebFrontendTests(unittest.TestCase):
                 with urllib.request.urlopen(req) as resp:
                     cleared = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(cleared["history"], [])
+
+                # Retry-complex endpoint calls controller.retry_book_complex
+                with mock.patch.object(ctrl, "retry_book_complex", return_value={"running": True, "books": []}) as m_retry:
+                    req_retry = urllib.request.Request(
+                        f"{url}/api/books/1/retry-complex",
+                        data=b"{}",
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_retry) as resp:
+                        self.assertEqual(resp.status, 200)
+                        retried = json.loads(resp.read().decode("utf-8"))
+                        self.assertTrue(retried["running"])
+                    m_retry.assert_called_once_with(1)
             finally:
                 server.shutdown()
                 server.server_close()

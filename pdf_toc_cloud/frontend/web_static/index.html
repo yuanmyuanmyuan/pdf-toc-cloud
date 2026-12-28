@@ -57,11 +57,10 @@
       <div class="control-footer">
         <div class="options-row">
           <label class="select-inline">
-            <span>S2 审查</span>
-            <select id="opt-s2-mode">
-              <option value="off">off（跳过）</option>
-              <option value="auto">auto（按需）</option>
-              <option value="always">always（必跑）</option>
+            <span>处理模式</span>
+            <select id="opt-pipeline-mode">
+              <option value="auto" selected>自动（推荐）</option>
+              <option value="simple">简单（快速单册）</option>
             </select>
           </label>
           <label class="check-inline">
@@ -169,6 +168,7 @@
         <div class="pane-header">
           <h2 id="inspector-title">书籍详情</h2>
           <div class="inspector-actions">
+            <button id="btn-retry-complex" class="btn btn-xs btn-secondary" type="button" disabled>用复杂版重做</button>
             <button id="btn-open-book-pdf" class="btn btn-xs btn-ghost" type="button" disabled>打开 PDF</button>
             <button id="btn-open-book-work" class="btn btn-xs btn-ghost" type="button" disabled>附件目录</button>
           </div>
@@ -184,6 +184,7 @@
 
         <div id="inspector-body" class="inspector-body hidden">
           <div id="inspector-meta" class="meta-chips"></div>
+          <div id="inspector-alerts" class="inspector-alerts hidden"></div>
 
           <div class="inspector-section">
             <div class="section-title-row">
@@ -269,38 +270,9 @@
             <input id="cfg-concurrency" type="number" min="1" max="128" />
           </label>
         </div>
-        <div class="two-col">
-          <label class="form-field">
-            <span>读取超时（秒）</span>
-            <input id="cfg-timeout" type="number" min="10" max="3600" />
-          </label>
-          <label class="form-field">
-            <span>S2 审查默认模式</span>
-            <select id="cfg-s2-mode">
-              <option value="off">off</option>
-              <option value="auto">auto</option>
-              <option value="always">always</option>
-            </select>
-          </label>
-        </div>
-      </div>
-
-      <div class="drawer-section">
-        <h3>二阶段（目录审查，可选）</h3>
         <label class="form-field">
-          <span>二阶段 API 地址</span>
-          <input id="cfg-content-api-base" type="text" />
-        </label>
-        <label class="form-field">
-          <span>二阶段 API 密钥</span>
-          <div class="input-row">
-            <input id="cfg-content-api-key" type="password" autocomplete="off" />
-            <button class="btn btn-xs btn-ghost toggle-secret" data-target="cfg-content-api-key" type="button">显示</button>
-          </div>
-        </label>
-        <label class="form-field">
-          <span>二阶段模型</span>
-          <input id="cfg-content-model" type="text" />
+          <span>读取超时（秒）</span>
+          <input id="cfg-timeout" type="number" min="10" max="3600" />
         </label>
       </div>
     </div>

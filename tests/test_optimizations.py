@@ -9,14 +9,15 @@ except ImportError:
 
 from pdf_toc_cloud.core.models import TocEntry
 from pdf_toc_cloud.processing.llm_client import image_to_data_url
-from pdf_toc_cloud.processing.toc_apply import apply_toc, parse_toc_markdown
-from pdf_toc_cloud.processing.toc_recognition import (
-    apply_toc_patches,
+from pdf_toc_cloud.processing.simple_line import (
+    _split_two_column_if_needed,
+    clean_and_dedup_entries,
     pre_normalize_entries,
+    stitch_and_split_toc_pages,
 )
 
 
-class Stage2PatchAndNormalizationTests(unittest.TestCase):
+class SimpleLineNormalizationTests(unittest.TestCase):
     def test_pre_normalize_merges_wraps_and_aligns_groups(self):
         groups = [
             (
@@ -59,66 +60,16 @@ class Stage2PatchAndNormalizationTests(unittest.TestCase):
             ],
         )
 
-    def test_apply_toc_patches_handles_move_delete_update_merge_and_relevel(self):
-        entries = [
-            TocEntry(1, "噪声书名", 1),
-            TocEntry(1, "第12章 环境", 433),
-            TocEntry(2, "12.5 动植物", 453),
-            TocEntry(1, "第13章 区域", 473),
-            TocEntry(2, "13.1 性质", 473),
-            TocEntry(2, "12.6 固体废物", 459),
-            TocEntry(3, "城市垃圾", 459),
-            TocEntry(2, "13.2 结", None),
-            TocEntry(3, "构", 476),
+    def test_clean_and_dedup_entries(self):
+        raw = [
+            TocEntry(1, "目录", None),
+            TocEntry(1, "第1章 绪论", 1),
+            TocEntry(1, "第1章 绪论", 1),
+            TocEntry(2, "1.1 背景", 2),
         ]
-        patches = [
-            {"op": "delete", "ids": [1]},
-            {"op": "move", "from": 6, "to": 7, "after": 3},
-            {"op": "merge_prev", "id": 9},
-            {"op": "update", "id": 2, "title": "第12章 人类对环境的影响"},
-        ]
-        patched = apply_toc_patches(entries, patches)
-        self.assertEqual(
-            patched,
-            [
-                TocEntry(1, "第12章 人类对环境的影响", 433),
-                TocEntry(2, "12.5 动植物", 453),
-                TocEntry(2, "12.6 固体废物", 459),
-                TocEntry(3, "城市垃圾", 459),
-                TocEntry(1, "第13章 区域", 473),
-                TocEntry(2, "13.1 性质", 473),
-                TocEntry(2, "13.2 结构", 476),
-            ],
-        )
-
-    def test_pipe_separator_parses_in_toc_apply(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            md = Path(tmp) / "toc.md"
-            md.write_text(
-                "第1篇 总论\n  第1章 绪论 | 1\n    1.1 背景 | 2\n",
-                encoding="utf-8",
-            )
-            items = parse_toc_markdown(md)
-        self.assertEqual(items, [(1, "第1篇 总论", 1), (2, "第1章 绪论", 1), (3, "1.1 背景", 2)])
-
-    def test_preface_before_chapter1_clamped_to_front_matter(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            src = root / "book.pdf"
-            out = root / "book_out.pdf"
-            with fitz.open() as doc:
-                for _ in range(60):
-                    doc.new_page(width=200, height=300)
-                doc.save(src)
-            toc_items = [
-                (1, "前言", 20),
-                (1, "第1章 绪论", 3),
-                (2, "1.1 概念", 4),
-            ]
-            apply_toc(src, toc_items, out, offset=23, page_map_path=None)
-            with fitz.open(out) as doc:
-                written = doc.get_toc()
-        self.assertEqual(written, [[1, "前言", 20], [1, "第1章 绪论", 26], [2, "1.1 概念", 27]])
+        cleaned = clean_and_dedup_entries(raw)
+        self.assertEqual(len(cleaned), 2)
+        self.assertEqual(cleaned[0].title, "第1章 绪论")
 
     def test_image_to_data_url_uses_jpeg_when_smaller(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -134,6 +85,46 @@ class Stage2PatchAndNormalizationTests(unittest.TestCase):
                 page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False).save(png_path)
             url = image_to_data_url(png_path)
         self.assertTrue(url.startswith("data:image/jpeg;base64,") or url.startswith("data:image/png;base64,"))
+
+    def test_dark_gray_two_column_page_splits_cleanly(self):
+        from PIL import Image, ImageDraw
+
+        # 1. Uniform dark-gray 2-column page (like p.49)
+        im = Image.new("RGB", (600, 900), (90, 90, 90))
+        draw = ImageDraw.Draw(im)
+        for y in range(180, 820, 45):
+            for x in range(40, 240, 18):
+                draw.rectangle((x, y, x + 8, y + 14), fill=(25, 25, 25))
+            for x in range(360, 560, 18):
+                draw.rectangle((x, y, x + 8, y + 14), fill=(25, 25, 25))
+        parts = _split_two_column_if_needed(im)
+        self.assertEqual(len(parts), 2)
+        self.assertLess(parts[0].width, 350)
+        self.assertLess(parts[1].width, 350)
+
+        # 2. Split-tone half-gray / half-white 2-column page (like p.50)
+        im2 = Image.new("RGB", (600, 900), (255, 255, 255))
+        draw2 = ImageDraw.Draw(im2)
+        draw2.rectangle((0, 0, 290, 320), fill=(120, 120, 120))
+        for y in range(180, 820, 45):
+            for x in range(40, 240, 18):
+                draw2.rectangle((x, y, x + 8, y + 14), fill=(25, 25, 25))
+            for x in range(360, 560, 18):
+                draw2.rectangle((x, y, x + 8, y + 14), fill=(25, 25, 25))
+        parts2 = _split_two_column_if_needed(im2)
+        self.assertEqual(len(parts2), 2)
+
+        # 3. Single-column page crossing center must NOT be split
+        im3 = Image.new("RGB", (600, 900), (255, 255, 255))
+        draw3 = ImageDraw.Draw(im3)
+        for y in range(180, 820, 45):
+            for x in range(60, 540, 18):
+                draw3.rectangle((x, y, x + 8, y + 14), fill=(25, 25, 25))
+        self.assertEqual(len(_split_two_column_if_needed(im3)), 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            slices = stitch_and_split_toc_pages([(1, im)], Path(tmp), target_slices=4, min_slice_height=200)
+            self.assertGreaterEqual(len(slices), 2)
 
 
 if __name__ == "__main__":

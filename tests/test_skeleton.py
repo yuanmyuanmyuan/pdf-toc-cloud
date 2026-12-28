@@ -6,14 +6,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from pdf_toc_cloud.processing import complex_locator as locator
+from pdf_toc_cloud.core import models
+from pdf_toc_cloud.processing import pipeline
+from pdf_toc_cloud.entry import triage
+
 ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT.parent))
-locator = importlib.import_module(ROOT.name + ".processing.cloud_locator")
-models = importlib.import_module(ROOT.name + ".core.models")
-pipeline = importlib.import_module(ROOT.name + ".processing.pipeline")
-
-
-triage = importlib.import_module(ROOT.name + ".entry.triage")
 
 
 class SkeletonTests(unittest.TestCase):
@@ -96,7 +94,7 @@ class SkeletonTests(unittest.TestCase):
 
     def test_anchor_upload_preserves_jpeg(self):
         import base64
-        client = importlib.import_module(ROOT.name + ".processing.llm_client")
+        from pdf_toc_cloud.processing import llm_client as client
         with tempfile.TemporaryDirectory(dir=ROOT) as td:
             path = Path(td)/"anchor_r0_0_b01.jpg"
             locator.Image.new("RGB", (2578,1728), "white").save(path)
@@ -130,17 +128,19 @@ class SkeletonTests(unittest.TestCase):
                     return '{"toc":[true,true]}'
                 return '{"items":[[1,"Chapter #","Chapter 1",1]]}' if images[0].stem == "page_00001" else '{"items":[]}'
 
-            spec = triage.run_triage(pdf, root, call_llm=llm, force=True)
+            spec = triage.run_triage(pdf, root, force=True)
             self.assertEqual(spec.status, "PASS", spec.reason)
+            pipeline.run_pipeline(
+                spec, out_pdf=root / "out.pdf", work_dir=root / "work",
+                call_llm=llm, pipeline_mode="complex",
+            )
             pm = spec.page_map_data
             self.assertEqual(pm["physical_gaps"], [])
-            self.assertEqual(pm["spans"], [[[1,3],[1,3]], [[4,12],[1,9]]])
-            self.assertEqual(pm["tagged_spans"], [[1,3]])
-            self.assertEqual(pm["toc_candidates"], [[1,3]])
-            pipeline.run_pipeline(spec, out_pdf=root/"out.pdf", work_dir=root/"work",
-                                  call_llm=llm, call_content_llm=llm, toc_mode="pages")
-            with locator.fitz.open(root/"out.pdf") as doc:
-                self.assertEqual(doc.get_toc(), [[1,"Chapter 1",4]])
+            self.assertEqual(pm["spans"], [[[1, 3], [1, 3]], [[4, 12], [1, 9]]])
+            self.assertEqual(pm["tagged_spans"], [[1, 3]])
+            self.assertEqual(pm["toc_candidates"], [[1, 3]])
+            with locator.fitz.open(root / "out.pdf") as doc:
+                self.assertEqual(doc.get_toc(), [[1, "Chapter 1", 4]])
 
     def test_tagged_and_gap_union_preserves_other_pages(self):
         self.assertEqual(locator.merge_ranges([(1,2),(7,8),[3,6],[11,13]]), [[1,8],[11,13]])
@@ -186,21 +186,20 @@ class SkeletonTests(unittest.TestCase):
                     return '{"toc":[false,true,true]}'
                 return '{"items":[[1,"Chapter #","Chapter 1",1]]}' if images[0].stem == "page_00002" else '{"items":[]}'
 
-            with patch.object(locator, "_probe_pages_batch", spy_probe):
-                spec = triage.run_triage(pdf, root, call_llm=llm, force=True)
+            spec = triage.run_triage(pdf, root, force=True)
             self.assertEqual(spec.status, "PASS", spec.reason)
+            with patch.object(locator, "_probe_pages_batch", spy_probe):
+                pipeline.run_pipeline(
+                    spec,
+                    out_pdf=root / "out.pdf",
+                    work_dir=root / "work",
+                    call_llm=llm,
+                    pipeline_mode="complex",
+                )
             pm = spec.page_map_data
             self.assertEqual(pm["spans"], [[[2, 5], [1, 4]], [[6, 80], [1, 75]]])
             self.assertEqual(pm["tagged_spans"], [[2, 5]])
             self.assertEqual(pm["toc_candidates"], [[1, 5]])
-            pipeline.run_pipeline(
-                spec,
-                out_pdf=root / "out.pdf",
-                work_dir=root / "work",
-                call_llm=llm,
-                call_content_llm=llm,
-                toc_mode="pages",
-            )
             with locator.fitz.open(root / "out.pdf") as doc:
                 self.assertEqual(doc.get_toc(), [[1, "Chapter 1", 6]])
 
@@ -335,7 +334,7 @@ class SkeletonTests(unittest.TestCase):
 
     def test_anchor_toc_recheck_image_not_downscaled_and_concurrency_configurable(self):
         import base64
-        client = importlib.import_module(ROOT.name + ".processing.llm_client")
+        from pdf_toc_cloud.processing import llm_client as client
         client.configure_concurrency(6)
         self.assertEqual(client._GLOBAL_CONCURRENCY_LIMIT, 6)
         client.configure_concurrency(32)
@@ -374,36 +373,44 @@ class SkeletonTests(unittest.TestCase):
             self.assertEqual(ranges, [[6, 6]])
 
     def test_pdf_pipeline(self):
-        self.assertTrue(Path(locator.__file__).is_relative_to(ROOT))
         with tempfile.TemporaryDirectory(dir=ROOT) as td:
             root = Path(td)
             pdf = root / "in.pdf"
             with locator.fitz.open() as doc:
                 for i in range(1, 13):
-                    doc.new_page(width=300,height=400).insert_text((30,60), str(i))
+                    doc.new_page(width=300, height=400).insert_text((30, 60), str(i))
                 doc.save(pdf)
+
             def llm(label, prompt, images):
                 if '"pages"' in prompt:
                     self.assertNotIn("P =", prompt)
                     self.assertNotIn("物理页", prompt)
                     if "标尺" in prompt:
-                        groups = [[[None,None,True],[3,"E",False]], [[6,"E",False],[9,"E",False]], [[12,"E",False]]]
-                        return json.dumps({"pages":groups[int(images[0].stem[-2:])-1]})
+                        groups = [[[None, None, True], [3, "E", False]], [[6, "E", False], [9, "E", False]], [[12, "E", False]]]
+                        return json.dumps({"pages": groups[int(images[0].stem[-2:]) - 1]})
                     return '{"pages":[null]}'
                 if '"toc"' in prompt:
                     return '{"toc":[true,true]}'
-                return '{"items":[[1,"A",3],[1,"B",10]]}'
-            spec = triage.run_triage(pdf, root, call_llm=llm, force=True)
+                if images[0].stem == "page_00001":
+                    return '{"items":[[1,null,"A",3],[1,null,"B",10]]}'
+                return '{"items":[]}'
+
+            spec = triage.run_triage(pdf, root, force=True)
             self.assertEqual(spec.status, "PASS", spec.reason)
-            self.assertEqual(spec.page_map_data["physical_gaps"], [[1,2]])
+            pipeline.run_pipeline(
+                spec,
+                out_pdf=root / "out.pdf",
+                work_dir=root / "work",
+                call_llm=llm,
+                pipeline_mode="complex",
+                max_workers=1,
+            )
+            self.assertEqual(spec.page_map_data["physical_gaps"], [[1, 2]])
             self.assertEqual(spec.page_map_data["toc_marks"], [1])
-            self.assertEqual(spec.page_map_data["toc_candidates"], [[1,2]])
-            self.assertEqual(spec.page_map_data["anchor_bands"], {"3":"E","6":"E","9":"E","12":"E"})
-            with locator.Image.open(root/"anchor_r1_0_b01.jpg") as crop:
+            self.assertEqual(spec.page_map_data["toc_candidates"], [[1, 2]])
+            self.assertEqual(spec.page_map_data["anchor_bands"], {"3": "E", "6": "E", "9": "E", "12": "E"})
+            with locator.Image.open(root / "work" / "anchor_r1_0_b01.jpg") as crop:
                 self.assertEqual(crop.width, 1152)
-                self.assertAlmostEqual(crop.height, 1536*.23 + 40, delta=1)
-            spec = models.BookSpec.from_dict(spec.to_dict())
-            pipeline.run_pipeline(spec, out_pdf=root/"out.pdf", work_dir=root/"work",
-                                  call_llm=llm, call_content_llm=llm, s2_mode="off", max_workers=1)
-            with locator.fitz.open(root/"out.pdf") as doc:
-                self.assertEqual(doc.get_toc(), [[1,"A",3],[1,"B",10]])
+                self.assertAlmostEqual(crop.height, 1536 * 0.23 + 40, delta=1)
+            with locator.fitz.open(root / "out.pdf") as doc:
+                self.assertEqual(doc.get_toc(), [[1, "A", 3], [1, "B", 10]])

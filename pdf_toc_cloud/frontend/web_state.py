@@ -12,12 +12,15 @@ import threading
 import time
 from typing import Any
 
-import fitz
+try:
+    import pymupdf as fitz
+except ImportError:
+    import fitz  # type: ignore[no-redef]
 
-from pdf_toc_cloud.core.models import BookSpec, PdfJobResult
-from pdf_toc_cloud.core.scheduler import run_batch
-from pdf_toc_cloud.frontend import config as config_mod
-from pdf_toc_cloud.frontend.reporting import (
+from ..core.models import BookSpec, PdfJobResult
+from ..core.scheduler import run_batch
+from . import config as config_mod
+from .reporting import (
     book_work_dir,
     find_duplicate_output_names,
     output_pdf_path,
@@ -101,9 +104,6 @@ class WebAppController:
             api_base=str(payload.get("api_base", config_mod.DEFAULT_API_BASE)),
             api_key=str(payload.get("api_key", "")),
             model=str(payload.get("model", config_mod.DEFAULT_STAGE1_MODEL)),
-            content_api_base=str(payload.get("content_api_base", config_mod.DEFAULT_API_BASE)),
-            content_api_key=str(payload.get("content_api_key", "")),
-            content_model=str(payload.get("content_model", config_mod.DEFAULT_STAGE2_MODEL)),
             llm_timeout_sec=_parse_int(
                 payload.get("llm_timeout_sec"), config_mod.DEFAULT_LLM_TIMEOUT_SEC, minimum=10
             ),
@@ -111,8 +111,9 @@ class WebAppController:
             global_concurrency=_parse_int(
                 payload.get("global_concurrency"), config_mod.DEFAULT_GLOBAL_CONCURRENCY, minimum=1
             ),
-            s2_mode=config_mod.normalize_s2_mode(payload.get("s2_mode", config_mod.DEFAULT_S2_MODE)),
-            toc_range_mode=str(payload.get("toc_range_mode", config_mod.DEFAULT_TOC_RANGE_MODE) or "auto"),
+            pipeline_mode=config_mod.normalize_pipeline_mode(
+                payload.get("pipeline_mode", config_mod.DEFAULT_PIPELINE_MODE)
+            ),
             target_path=target_path,
         )
         res = self.get_config()
@@ -137,9 +138,6 @@ class WebAppController:
             api_base=str(raw.get("api_base", config_mod.DEFAULT_API_BASE)),
             api_key=str(raw.get("api_key", "")),
             model=str(raw.get("model", config_mod.DEFAULT_STAGE1_MODEL)),
-            content_api_base=str(raw.get("content_api_base", raw.get("api_base", config_mod.DEFAULT_API_BASE))),
-            content_api_key=str(raw.get("content_api_key", raw.get("api_key", ""))),
-            content_model=str(raw.get("content_model", config_mod.DEFAULT_STAGE2_MODEL)),
             llm_timeout_sec=_parse_int(
                 raw.get("llm_timeout_sec"), config_mod.DEFAULT_LLM_TIMEOUT_SEC, minimum=10
             ),
@@ -149,8 +147,9 @@ class WebAppController:
                 config_mod.DEFAULT_GLOBAL_CONCURRENCY,
                 minimum=1,
             ),
-            s2_mode=config_mod.normalize_s2_mode(raw.get("s2_mode", config_mod.DEFAULT_S2_MODE)),
-            toc_range_mode=str(raw.get("toc_range_mode", config_mod.DEFAULT_TOC_RANGE_MODE) or "auto"),
+            pipeline_mode=config_mod.normalize_pipeline_mode(
+                raw.get("pipeline_mode", config_mod.DEFAULT_PIPELINE_MODE)
+            ),
             target_path=config_mod.ACTIVE_LLM_CONFIG_PATH,
         )
         res = self.get_config()
@@ -192,11 +191,17 @@ class WebAppController:
             self._append_log_locked(text)
             if self._active_book_idx is not None and 1 <= self._active_book_idx <= len(self._books):
                 book = self._books[self._active_book_idx - 1]
-                if "[云端页码映射]" in text:
-                    book["stage"] = "triage"
-                elif "[云端网格定位]" in text or "[目录范围]" in text:
+                if "[自动路由]" in text:
+                    book["stage"] = "route_probe"
+                elif "[简单偏移]" in text:
+                    book["stage"] = "simple_probe"
+                elif "[页码骨架]" in text or "[页码位置]" in text:
+                    book["stage"] = "complex_skeleton"
+                elif "[云端网格定位]" in text or "[简单网格定位]" in text:
                     book["stage"] = "grid_locate"
-                elif "[两阶段目录识别]" in text:
+                elif "[整页目录识别]" in text:
+                    book["stage"] = "page_tree"
+                elif "[切片目录识别]" in text:
                     book["stage"] = "s1_extract"
                 elif "[耗时明细]" in text:
                     parsed_timings: dict[str, float] = {}
@@ -208,6 +213,43 @@ class WebAppController:
                     if parsed_timings:
                         book["timings"] = parsed_timings
             self._notify_locked()
+
+    def _find_book_locked(self, book_id: int) -> dict[str, Any] | None:
+        for b in self._books:
+            if b.get("id") == book_id:
+                return dict(b)
+        for h in self._history:
+            if h.get("id") == book_id:
+                return dict(h)
+        return None
+
+    def retry_book_complex(self, book_id: int) -> dict[str, Any]:
+        """Re-run a single book from current batch or history using the complex line."""
+        with self._lock:
+            if self._running:
+                raise RuntimeError("已有任务正在运行，请先等待完成或点击停止")
+            book = self._find_book_locked(book_id)
+            if book is None:
+                raise KeyError(f"未找到编号为 {book_id} 的书籍记录")
+            out_dir = self._out_dir
+            if not out_dir and book.get("output"):
+                out_dir = str(Path(book["output"]).parent)
+        source_path = str(book.get("source") or "").strip()
+        if not source_path or not Path(source_path).is_file():
+            raise FileNotFoundError(f"源文件不存在: {source_path}")
+        if not out_dir:
+            raise ValueError("无法确定输出根目录")
+        return self.start_task(
+            {
+                "input_mode": "pdf",
+                "input_path": source_path,
+                "out_dir": out_dir,
+                "mode": "process",
+                "pipeline_mode": "complex",
+                "force": True,
+                "retain_intermediates": True,
+            }
+        )
 
     def start_task(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -258,18 +300,21 @@ class WebAppController:
         api_base = str(cfg.get("api_base", config_mod.DEFAULT_API_BASE))
         api_key = str(cfg.get("api_key", "")).strip()
         model = str(cfg.get("model", config_mod.DEFAULT_STAGE1_MODEL))
-        content_api_base = str(cfg.get("content_api_base", api_base))
-        content_api_key = str(cfg.get("content_api_key", api_key)).strip() or api_key
-        content_model = str(cfg.get("content_model", config_mod.DEFAULT_STAGE2_MODEL))
         timeout_sec = _parse_int(cfg.get("llm_timeout_sec"), config_mod.DEFAULT_LLM_TIMEOUT_SEC, minimum=10)
         concurrency = config_mod.resolve_concurrency(cfg)
-        toc_range_mode = str(cfg.get("toc_range_mode", config_mod.DEFAULT_TOC_RANGE_MODE) or "auto")
-        s2_mode = config_mod.normalize_s2_mode(payload.get("s2_mode") or cfg.get("s2_mode"))
+        pipeline_mode = config_mod.normalize_pipeline_mode(
+            payload.get("pipeline_mode") or cfg.get("pipeline_mode")
+        )
 
         if not triage_only and not api_key:
-            raise ValueError("未配置一阶段 API Key，请先在右上角「模型配置」中填写并保存")
+            raise ValueError("未配置 API Key，请先在右上角「模型配置」中填写并保存")
 
         out_root.mkdir(parents=True, exist_ok=True)
+        if not triage_only and any(
+            pdf.resolve() == output_pdf_path(out_root, str(pdf.relative_to(base_dir))).resolve()
+            for pdf in pdfs
+        ):
+            raise ValueError("输入文件与输出文件路径相同，为保护源文件请选择不同的输出根目录")
         targets: list[tuple[Path, str, Path, Path]] = []
         books_init: list[dict[str, Any]] = []
         with self._lock:
@@ -290,6 +335,8 @@ class WebAppController:
                         "work_dir": str(work_dir),
                         "status": "pending",
                         "stage": "",
+                        "route": "",
+                        "route_reason": "",
                         "toc_count": 0,
                         "page_count": 0,
                         "elapsed": 0.0,
@@ -309,8 +356,8 @@ class WebAppController:
             self._logs.clear()
             self._stop_event.clear()
             self._append_log_locked(
-                f"任务启动：共 {len(targets)} 本 PDF，模式={'仅预处理' if triage_only else '完整处理'}，"
-                f"模型={model}，S2={s2_mode}，并发={concurrency}"
+                f"任务启动：共 {len(targets)} 本 PDF，模式={'仅预处理' if triage_only else pipeline_mode}，"
+                f"模型={model}，并发={concurrency}"
             )
             self._notify_locked()
 
@@ -318,18 +365,6 @@ class WebAppController:
             t0 = time.perf_counter()
             jobs: list[PdfJobResult] = []
             try:
-                def _callers(wd: Path):
-                    return config_mod.make_llm_callers(
-                        wd,
-                        api_base=api_base,
-                        api_key=api_key,
-                        model=model,
-                        content_api_base=content_api_base,
-                        content_api_key=content_api_key,
-                        content_model=content_model,
-                        timeout_sec=timeout_sec,
-                    )
-
                 def _on_start(idx: int, total: int, pdf: Path) -> None:
                     with self._lock:
                         self._active_book_idx = idx
@@ -362,7 +397,7 @@ class WebAppController:
                         m = _TOC_ITEMS_RE.search(summary)
                         if m:
                             toc_count = int(m.group(1))
-                    timings = timings_res.get("timings") or toc_res.get("timings") or {}
+                    timings = timings_res.get("stages") or toc_res.get("timings") or {}
                     actual_output = str(toc_res.get("output") or out_pdf)
 
                     with self._lock:
@@ -370,6 +405,8 @@ class WebAppController:
                         book["status"] = "preprocessed" if triage_only else "processed"
                         book["stage"] = "done"
                         book["output"] = actual_output
+                        book["route"] = str(toc_res.get("route") or "")
+                        book["route_reason"] = str(toc_res.get("route_reason") or "")
                         book["toc_count"] = toc_count
                         book["page_count"] = int(toc_res.get("total_pages", 0) or 0)
                         book["elapsed"] = round(sec, 2)
@@ -383,7 +420,7 @@ class WebAppController:
                 def _on_fail(idx: int, _total: int, pdf: Path, exc: Exception) -> None:
                     work_dir = Path(self._books[idx - 1]["work_dir"])
                     timings_res = _read_json_file(work_dir / "timings.json") or {}
-                    timings = timings_res.get("timings") or {}
+                    timings = timings_res.get("stages") or {}
                     with self._lock:
                         book = self._books[idx - 1]
                         book["status"] = "failed"
@@ -397,11 +434,11 @@ class WebAppController:
 
                 jobs = run_batch(
                     targets,
-                    call_llm_factory=lambda wd: _callers(wd)[0],
-                    call_content_llm_factory=lambda wd: _callers(wd)[1],
+                    call_llm_factory=lambda wd: config_mod.make_llm_caller(
+                        wd, api_base=api_base, api_key=api_key, model=model, timeout_sec=timeout_sec
+                    ),
                     force=force,
-                    toc_range_mode=toc_range_mode,
-                    s2_mode=s2_mode,
+                    pipeline_mode=pipeline_mode,
                     triage_only=triage_only,
                     retain_intermediates=retain_intermediates,
                     max_workers=concurrency,
@@ -505,16 +542,7 @@ class WebAppController:
 
     def get_book_detail(self, book_id: int) -> dict[str, Any]:
         with self._lock:
-            book: dict[str, Any] | None = None
-            for b in self._books:
-                if b.get("id") == book_id:
-                    book = dict(b)
-                    break
-            if book is None:
-                for h in self._history:
-                    if h.get("id") == book_id:
-                        book = dict(h)
-                        break
+            book = self._find_book_locked(book_id)
             if book is None:
                 raise KeyError(f"未找到编号为 {book_id} 的书籍记录")
 
@@ -555,7 +583,8 @@ class WebAppController:
 
         timings: dict[str, float] = {}
         raw_timings = (
-            (timings_res.get("timings") if timings_res else None)
+            (timings_res.get("stages") if timings_res else None)
+            or (timings_res.get("timings") if timings_res else None)
             or (toc_res.get("timings") if toc_res else None)
             or book.get("timings")
             or {}
@@ -568,10 +597,25 @@ class WebAppController:
                     pass
 
         spans: list[dict[str, Any]] = []
+        missing_gaps: list[dict[str, Any]] = []
         if spec_res and isinstance(spec_res.get("page_map_data"), dict):
             raw_spans = spec_res["page_map_data"].get("spans")
             if isinstance(raw_spans, list):
                 spans = raw_spans
+            raw_gaps = spec_res["page_map_data"].get("gaps")
+            if isinstance(raw_gaps, list):
+                missing_gaps = [
+                    g for g in raw_gaps if isinstance(g, dict) and g.get("kind") == "missing_pages"
+                ]
+
+        unresolved = (toc_res or {}).get("unresolved") or []
+        route = str((toc_res or {}).get("route") or (spec_res or {}).get("route") or book.get("route") or "")
+        route_reason = str(
+            (toc_res or {}).get("route_reason")
+            or (spec_res or {}).get("route_reason")
+            or book.get("route_reason")
+            or ""
+        )
 
         return {
             "book": book,
@@ -587,11 +631,15 @@ class WebAppController:
                 or source_page_count
                 or 0
             ),
+            "route": route,
+            "route_reason": route_reason,
             "toc_ranges": (toc_res or {}).get("toc_ranges") or [],
             "offset": (toc_res or {}).get("offset"),
             "review_status": (toc_res or {}).get("review_status") or "",
             "summary": (toc_res or {}).get("summary") or book.get("summary") or "",
             "spans": spans,
+            "missing_gaps": missing_gaps,
+            "unresolved": unresolved,
         }
 
     # ------------------------------------------------------------------

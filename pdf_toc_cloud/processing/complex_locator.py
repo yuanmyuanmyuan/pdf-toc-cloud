@@ -4,7 +4,6 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 import math
 from pathlib import Path
-import re
 from typing import Any
 
 try:
@@ -13,8 +12,8 @@ except ImportError:
     import fitz  # type: ignore[no-redef]
 from PIL import Image, ImageDraw, ImageFont
 
-from ..core.models import PageSpan, extract_physical_gaps, analyze_span_gaps, merge_page_spans
-from ..processing.llm_client import parse_json_object
+from ..core.models import PageSpan, analyze_span_gaps, extract_physical_gaps, merge_page_spans
+from .llm_client import parse_json_object
 
 BANDS = "ABCDE"
 LEARN_PROMPT = (
@@ -38,80 +37,6 @@ TOC_SAMPLE_PROMPT = (
     '严格返回 JSON：{"toc": [true/false, ...]}，数组长度必须等于本图格数。'
 )
 
-GRID_TOC_RANGE_PROMPT = (
-    "每张拼图包含书中任意位置的候选页面缩略图，每格顶部红底标签“P = N”为真实 PDF 物理页码。\n"
-    "请逐张检查全部拼图，仅找出真正的【章节详细目录】物理页码起止范围（按章节顺序、页码递增；若有简目与详目，选详目；"
-    "严格排除按字母/拼音排列的术语索引、单条带多个页码的索引、符号表、参考文献、扉页、版权页、序言、习题及正文）。\n"
-    '严格返回 JSON：{"found": true, "ranges": [[起始物理页整数, 结束物理页整数]]}；'
-    '若拼图中没有真正的章节目录，必须直接返回 {"found": false, "ranges": []}。'
-)
-
-
-def render_page_grid_sheets(
-    pdf_path: Path,
-    physical_pages: list[int],
-    out_dir: Path,
-    prefix: str = "front",
-    *,
-    cols: int = 3,
-    rows: int = 3,
-    tile_width: int = 440,
-    jpeg_quality: int = 80,
-) -> list[Path]:
-    """Render pages into labeled cols x rows JPEG grid sheets with red `P = N` banners."""
-    out_dir.mkdir(parents=True, exist_ok=True)
-    if not physical_pages:
-        return []
-    per_sheet = max(1, cols * rows)
-    banner_h = 44
-    pad = 8
-    try:
-        font = ImageFont.load_default(size=28)
-    except TypeError:
-        font = ImageFont.load_default()
-    sheets: list[Path] = []
-
-    doc = fitz.open(pdf_path)
-    try:
-        for sheet_idx in range(0, len(physical_pages), per_sheet):
-            chunk = physical_pages[sheet_idx : sheet_idx + per_sheet]
-            tiles: list[Image.Image] = []
-            max_tile_h = 100
-            for phys in chunk:
-                if not (1 <= phys <= doc.page_count):
-                    continue
-                page = doc.load_page(phys - 1)
-                zoom = tile_width / max(1.0, float(page.rect.width))
-                pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
-                if pix.n > 3:
-                    pix = fitz.Pixmap(fitz.csRGB, pix)
-                page_img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-                tile = Image.new("RGB", (tile_width, pix.height + banner_h), (255, 255, 255))
-                draw = ImageDraw.Draw(tile)
-                draw.rectangle((0, 0, tile_width, banner_h), fill=(204, 0, 0))
-                draw.text((12, 6), f"P = {phys}", fill=(255, 255, 255), font=font)
-                tile.paste(page_img, (0, banner_h))
-                max_tile_h = max(max_tile_h, tile.height)
-                tiles.append(tile)
-
-            if not tiles:
-                continue
-            actual_rows = (len(tiles) + cols - 1) // cols
-            canvas_w = cols * tile_width + (cols + 1) * pad
-            canvas_h = actual_rows * max_tile_h + (actual_rows + 1) * pad
-            canvas = Image.new("RGB", (canvas_w, canvas_h), (240, 240, 240))
-            for i, tile in enumerate(tiles):
-                r, c = divmod(i, cols)
-                x = pad + c * (tile_width + pad)
-                y = pad + r * (max_tile_h + pad)
-                canvas.paste(tile, (x, y))
-            out_path = out_dir / f"{prefix}_grid_{len(sheets) + 1:02d}.jpg"
-            canvas.save(out_path, format="JPEG", quality=jpeg_quality, optimize=True)
-            sheets.append(out_path)
-    finally:
-        doc.close()
-    return sheets
-
 
 def _coerce_page_int(val: Any) -> int | None:
     if val is None or isinstance(val, bool):
@@ -128,7 +53,6 @@ def _coerce_page_int(val: Any) -> int | None:
 
 
 def _nearby_bands(page: int, locations: dict[int, str]) -> str:
-    # Learn locally so a change of layout does not affect the entire book.
     left = max((p for p in locations if p < page), default=None)
     right = min((p for p in locations if p > page), default=None)
     return "".join(sorted({locations[p] for p in (left, right) if p is not None}))
@@ -148,33 +72,42 @@ def _anchor_tile(page, bands: str, learn: bool) -> Image.Image:
         except TypeError:
             font = ImageFont.load_default()
         for i, letter in enumerate(BANDS):
-            top, bottom = i*h//5, (i+1)*h//5
-            for x in (0, w+64):
-                draw.rectangle((x, top, x+63, bottom-1), fill=("#174768", "#226e78")[i%2])
-                draw.text((x+32, (top+bottom)//2), letter, font=font, anchor="mm", fill="white")
+            top, bottom = i * h // 5, (i + 1) * h // 5
+            for x in (0, w + 64):
+                draw.rectangle((x, top, x + 63, bottom - 1), fill=("#174768", "#226e78")[i % 2])
+                draw.text((x + 32, (top + bottom) // 2), letter, font=font, anchor="mm", fill="white")
         return tile
     if not bands:
         return image
-    # Keep the entire width, including alternating left/right folios.
     intervals = []
     for band in bands:
         i = BANDS.index(band)
-        a, b = max(0, round(h*(i/5-.03))), min(h, round(h*((i+1)/5+.03)))
+        a, b = max(0, round(h * (i / 5 - 0.03))), min(h, round(h * ((i + 1) / 5 + 0.03)))
         if intervals and a <= intervals[-1][1]:
             intervals[-1] = (intervals[-1][0], b)
         else:
             intervals.append((a, b))
-    tile = Image.new("RGB", (w, sum(b-a for a,b in intervals)+6*(len(intervals)-1)), "#cccccc")
+    tile = Image.new("RGB", (w, sum(b - a for a, b in intervals) + 6 * (len(intervals) - 1)), "#cccccc")
     y = 0
-    for a,b in intervals:
-        tile.paste(image.crop((0,a,w,b)), (0,y))
-        y += b-a+6
+    for a, b in intervals:
+        tile.paste(image.crop((0, a, w, b)), (0, y))
+        y += b - a + 6
     return tile
 
 
-def _probe_pages_batch(pdf_path, pages, out_dir, call_llm, *, stage_label, round_tag,
-                       learn: bool, locations: dict[int, str], toc_marks: set[int],
-                       max_workers: int = 8) -> dict[int, int | None]:
+def _probe_pages_batch(
+    pdf_path: Path,
+    pages: list[int],
+    out_dir: Path,
+    call_llm: Callable[[str, str, list[Path]], str],
+    *,
+    stage_label: str,
+    round_tag: str,
+    learn: bool,
+    locations: dict[int, str],
+    toc_marks: set[int],
+    max_workers: int = 8,
+) -> dict[int, int | None]:
     jobs = []
     with fitz.open(pdf_path) as doc:
         pos = 0
@@ -183,9 +116,9 @@ def _probe_pages_batch(pdf_path, pages, out_dir, call_llm, *, stage_label, round
             chunk, tiles = [], []
             while pos < len(pages) and len(chunk) < (2 if learn else 6):
                 p = pages[pos]
-                tile = pending or _anchor_tile(doc[p-1], _nearby_bands(p, locations), learn)
+                tile = pending or _anchor_tile(doc[p - 1], _nearby_bands(p, locations), learn)
                 pending = None
-                if not learn and tiles and sum(t.height+18 for t in tiles)+tile.height > 2600:
+                if not learn and tiles and sum(t.height + 18 for t in tiles) + tile.height > 2600:
                     pending = tile
                     break
                 chunk.append(p)
@@ -207,16 +140,19 @@ def _probe_pages_batch(pdf_path, pages, out_dir, call_llm, *, stage_label, round
 
             width = max(t.width for t in labeled_tiles)
             height = max(t.height for t in labeled_tiles)
-            size = ((sum(t.width for t in labeled_tiles)+18*(len(labeled_tiles)-1), height) if learn else
-                    (width, sum(t.height for t in labeled_tiles)+18*(len(labeled_tiles)-1)))
+            size = (
+                (sum(t.width for t in labeled_tiles) + 18 * (len(labeled_tiles) - 1), height)
+                if learn
+                else (width, sum(t.height for t in labeled_tiles) + 18 * (len(labeled_tiles) - 1))
+            )
             canvas = Image.new("RGB", size, "#1752aa")
             offset = 0
             for tile in labeled_tiles:
                 canvas.paste(tile, (offset, 0) if learn else (0, offset))
-                offset += (tile.width if learn else tile.height)+18
-            path = out_dir / f"anchor_{round_tag}_b{len(jobs)+1:02d}.jpg"
+                offset += (tile.width if learn else tile.height) + 18
+            path = out_dir / f"anchor_{round_tag}_b{len(jobs) + 1:02d}.jpg"
             canvas.save(path, quality=95, subsampling=0)
-            jobs.append((len(jobs)+1, chunk, path))
+            jobs.append((len(jobs) + 1, chunk, path))
 
     def read(job):
         idx, chunk, path = job
@@ -295,12 +231,10 @@ def _assemble_spans_from_observations(
         if isinstance(x, int) and isinstance(y, int) and b - a == y - x
     ]
     if bridge_none:
-        # Bridge across None (e.g. chapter-opening pages without running headers) when flanking integers share the exact same offset.
         int_points = [(p, v) for p, v in points if isinstance(v, int)]
         for (a, x), (b, y) in zip(int_points, int_points[1:]):
             if b - a == y - x:
                 raw_spans.append(PageSpan(a, b, x, y))
-    # Bridge a single isolated wrong-integer OCR outlier only when its offset is already confirmed by adjacent pairs.
     confirmed_offsets = {s.offset for s in raw_spans}
     for i in range(1, len(points) - 1):
         a, x = points[i - 1]
@@ -319,8 +253,6 @@ def _assemble_spans_from_observations(
 
 
 def _refinement_pages(obs: dict[int, int | None], total: int, max_step: int | None) -> list[int]:
-    # Linear intervals merge immediately (unless caller explicitly sets max_step).
-    # For non-linear gaps, jump directly to theoretical page-1 boundaries first, then fan-out split.
     pending = {1, total} - obs.keys()
     points = sorted(obs)
     non_linear_gaps: list[tuple[int, int]] = []
@@ -339,7 +271,6 @@ def _refinement_pages(obs: dict[int, int | None], total: int, max_step: int | No
         parts = width if width <= 6 else (min(width, 8) if width > 12 else 5)
         pending.update(a + round(width * k / parts) for k in range(1, parts))
 
-    # Theoretical page-1 jump: pin down exact body start (t1) and the page right before it (t1 - 1).
     for p, printed in obs.items():
         if not isinstance(printed, int) or printed <= 1:
             continue
@@ -365,8 +296,9 @@ def build_cloud_page_map(
     max_rounds: int = 4,
     max_workers: int = 32,
     should_stop: Callable[[], bool] | None = None,
+    initial_seed: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Refine non-linear intervals with theoretical page-1 jumps within max_rounds."""
+    """Refine non-linear intervals with theoretical page-1 jumps within max_rounds (optionally reusing Round-0 probe seed)."""
     if max_step is not None and max_step < 1:
         raise ValueError("max_step must be positive")
     if total_pages < 1:
@@ -376,17 +308,40 @@ def build_cloud_page_map(
     locations: dict[int, str] = {}
     toc_marks: set[int] = set()
     toc_checked_pages: set[int] = set()
-    pages = sorted({1, total_pages, *_initial_probe_pages(total_pages)})
-    rnd = 0
+
+    if initial_seed:
+        obs.update(initial_seed.get("obs") or {})
+        locations.update(initial_seed.get("locations") or {})
+        toc_marks.update(initial_seed.get("toc_marks") or set())
+        toc_checked_pages.update(initial_seed.get("toc_checked_pages") or set())
+        if logger:
+            logger(
+                f"[页码位置] 复用自动探针观测 {len(obs)} 页，有效标尺 {len(locations)}/{len(obs)}，"
+                f"区域 {sorted(set(locations.values())) or '未确定，使用整页'}"
+            )
+        if max_step is None and not any(isinstance(v, int) for v in obs.values()):
+            raise RuntimeError("全书首轮抽样均无印刷阿拉伯页码，暂不支持无页码电子书")
+        rnd = 1
+        pages = [] if (max_step is None and rnd >= max(1, max_rounds)) else _refinement_pages(obs, total_pages, max_step)
+    else:
+        rnd = 0
+        pages = sorted({1, total_pages, *_initial_probe_pages(total_pages)})
+
     while pages:
         for start in range(0, len(pages), 24):
             if should_stop and should_stop():
                 raise RuntimeError("用户请求停止")
-            chunk = pages[start:start + 24]
+            chunk = pages[start : start + 24]
             result = _probe_pages_batch(
-                pdf_path, chunk, out_dir, call_llm,
+                pdf_path,
+                chunk,
+                out_dir,
+                call_llm,
                 stage_label="全书锚点初探" if not rnd else f"页码多叉细化-第{rnd}轮",
-                round_tag=f"r{rnd}_{start}", learn=rnd == 0, locations=locations, toc_marks=toc_marks,
+                round_tag=f"r{rnd}_{start}",
+                learn=rnd == 0,
+                locations=locations,
+                toc_marks=toc_marks,
                 max_workers=max_workers,
             )
             if set(result) != set(chunk):
@@ -396,7 +351,10 @@ def build_cloud_page_map(
                 toc_checked_pages.update(chunk)
         if rnd == 0:
             if logger:
-                logger(f"[页码位置] 首轮有效标尺 {len(locations)}/{len(obs)}，区域 {sorted(set(locations.values())) or '未确定，使用整页'}")
+                logger(
+                    f"[页码位置] 首轮有效标尺 {len(locations)}/{len(obs)}，"
+                    f"区域 {sorted(set(locations.values())) or '未确定，使用整页'}"
+                )
             if max_step is None and not any(isinstance(v, int) for v in obs.values()):
                 raise RuntimeError("全书首轮抽样均无印刷阿拉伯页码，暂不支持无页码电子书")
         rnd += 1
@@ -406,14 +364,12 @@ def build_cloud_page_map(
 
     spans = _assemble_spans_from_observations(obs, total_pages, bridge_none=(max_step is None))
     gaps = extract_physical_gaps(spans, total_pages)
-    # Prune trailing span and trailing gaps BEFORE unlearned-span recheck.
     last_span_end = spans[-1].phys_end if spans else total_pages
     candidate_gaps = [g for g in gaps if g[0] <= last_span_end]
     candidate_spans = spans[:-1] if len(spans) >= 2 else spans
 
     unlearned_spans = [
-        s for s in candidate_spans
-        if not any(s.phys_start <= p <= s.phys_end for p in toc_checked_pages)
+        s for s in candidate_spans if not any(s.phys_start <= p <= s.phys_end for p in toc_checked_pages)
     ]
     if unlearned_spans:
         recheck_pages: list[int] = []
@@ -426,11 +382,17 @@ def build_cloud_page_map(
         for start in range(0, len(recheck_pages), 24):
             if should_stop and should_stop():
                 raise RuntimeError("用户请求停止")
-            chunk = recheck_pages[start:start + 24]
+            chunk = recheck_pages[start : start + 24]
             result = _probe_pages_batch(
-                pdf_path, chunk, out_dir, call_llm,
+                pdf_path,
+                chunk,
+                out_dir,
+                call_llm,
                 stage_label="未检区间目录复核",
-                round_tag=f"toc_{start}", learn=True, locations=locations, toc_marks=toc_marks,
+                round_tag=f"toc_{start}",
+                learn=True,
+                locations=locations,
+                toc_marks=toc_marks,
                 max_workers=max_workers,
             )
             if set(result) != set(chunk):
@@ -474,26 +436,6 @@ def merge_ranges(ranges) -> list[list[int]]:
         else:
             merged.append([start, end])
     return merged
-
-
-def parse_grid_toc_range(raw: str) -> tuple[bool, list[tuple[int, int]]]:
-    data = parse_json_object(raw)
-    found = bool(data.get("found", True))
-    ranges_raw = data.get("ranges")
-    ranges: list[tuple[int, int]] = []
-    if isinstance(ranges_raw, list):
-        for item in ranges_raw:
-            if isinstance(item, (list, tuple)) and len(item) >= 2:
-                s = _coerce_page_int(item[0])
-                e = _coerce_page_int(item[1])
-                if s is not None and e is not None:
-                    ranges.append((min(s, e), max(s, e)))
-    elif "start" in data and "end" in data:
-        s = _coerce_page_int(data.get("start"))
-        e = _coerce_page_int(data.get("end"))
-        if s is not None and e is not None:
-            ranges.append((min(s, e), max(s, e)))
-    return found and bool(ranges), ranges
 
 
 def _sample_gap_points(start: int, end: int) -> list[int]:
@@ -564,6 +506,7 @@ def locate_toc_pages_across_gaps(
     max_workers: int = 32,
 ) -> tuple[list[int], list[list[int]]]:
     """One-round interpolated sampling across candidate intervals; keep full-hit and half-hit sub-intervals (with infill fallback if round 1 misses a 1-page TOC)."""
+    del max_pages_per_call
     valid_gaps = [(g_start, g_end) for g_start, g_end in gaps if g_end >= g_start]
     gap_samples: list[list[int]] = []
     all_pages_set: set[int] = set()
@@ -625,7 +568,6 @@ def locate_toc_pages_across_gaps(
     is_toc = _run_sample_round(sorted(all_pages_set), "目录抽样定位")
     kept = _bracket_hits(gap_samples, is_toc)
 
-    # Fallback infill round if round 1 found zero hits (e.g. a 1-page TOC landed between step=2 probes).
     if not kept:
         infill_pages: set[int] = set()
         denser_samples: list[list[int]] = []
@@ -651,194 +593,3 @@ def locate_toc_pages_across_gaps(
     merged_ranges = merge_ranges(kept)
     toc_pages = sorted({p for s, e in merged_ranges for p in range(s, e + 1)})
     return toc_pages, merged_ranges
-
-
-def _split_two_column_if_needed(rgb: Image.Image) -> list[Image.Image]:
-    """Split a two-column TOC page into [left, right] strips if a clear center gutter exists."""
-    W, H = rgb.size
-    if W < 200 or H < 200:
-        return [rgb]
-    w_s = min(240, W)
-    h_s = max(1, round(H * (w_s / W)))
-    gray = rgb.convert("L").resize((w_s, h_s), Image.Resampling.BILINEAR)
-    pixels = list(gray.getdata())
-
-    r_top = int(0.15 * h_s)
-    body_rows = max(1, h_s - r_top)
-    c_lo = int(0.46 * w_s)
-    c_hi = int(0.54 * w_s)
-    col_dark = [0] * w_s
-    for r in range(r_top, h_s):
-        row_start = r * w_s
-        for c in range(w_s):
-            if pixels[row_start + c] < 230:
-                col_dark[c] += 1
-
-    left_ink = sum(col_dark[:c_lo]) / max(1, c_lo * body_rows)
-    right_ink = sum(col_dark[c_hi:]) / max(1, (w_s - c_hi) * body_rows)
-    if left_ink <= 0.015 or right_ink <= 0.015:
-        return [rgb]
-
-    best_gutter: tuple[int, int] | None = None
-    cur_start: int | None = None
-    for c in range(c_lo, c_hi + 1):
-        is_empty = (col_dark[c] / body_rows) < 0.01
-        if is_empty:
-            if cur_start is None:
-                cur_start = c
-        else:
-            if cur_start is not None:
-                length = c - cur_start
-                if length >= 3 and (best_gutter is None or length > best_gutter[1] - best_gutter[0]):
-                    best_gutter = (cur_start, c)
-                cur_start = None
-    if cur_start is not None:
-        length = (c_hi + 1) - cur_start
-        if length >= 3 and (best_gutter is None or length > best_gutter[1] - best_gutter[0]):
-            best_gutter = (cur_start, c_hi + 1)
-
-    if best_gutter is None:
-        return [rgb]
-
-    cx_s = (best_gutter[0] + best_gutter[1]) / 2.0
-    cx = max(20, min(W - 20, round(cx_s * (W / w_s))))
-    return [
-        rgb.crop((0, 0, min(W, cx + 6), H)),
-        rgb.crop((max(0, cx - 6), 0, W, H)),
-    ]
-
-
-def stitch_and_split_toc_pages(
-    pages: list[tuple[int, Image.Image]],
-    out_dir: Path,
-    *,
-    target_slices: int = 32,
-    min_slice_height: int = 420,
-    jpeg_quality: int = 85,
-) -> list[tuple[Path, int, int]]:
-    """Stitch ordered in-memory TOC pages vertically (splitting 2-column pages first) into whitespace-safe slices."""
-    if not pages:
-        return []
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    strips: list[tuple[Image.Image, int]] = []
-    for page_num, im in pages:
-        rgb = im.convert("RGB")
-        for part in _split_two_column_if_needed(rgb):
-            strips.append((part, page_num))
-
-    if not strips:
-        return []
-
-    canvas_w = min(1400, max(im.width for im, _ in strips))
-    norm_strips: list[tuple[Image.Image, int]] = []
-    for im, page_num in strips:
-        if im.width != canvas_w:
-            new_h = max(1, round(im.height * (canvas_w / im.width)))
-            im = im.resize((canvas_w, new_h), Image.Resampling.LANCZOS)
-        norm_strips.append((im, page_num))
-
-    gap = 16
-    total_h = sum(im.height for im, _ in norm_strips) + gap * max(0, len(norm_strips) - 1)
-    canvas = Image.new("RGB", (canvas_w, total_h), (255, 255, 255))
-    strip_spans: list[tuple[int, int, int]] = []
-    y_cursor = 0
-    for im, page_num in norm_strips:
-        canvas.paste(im, (0, y_cursor))
-        strip_spans.append((y_cursor, y_cursor + im.height, page_num))
-        y_cursor += im.height + gap
-
-    n_slices = min(max(1, target_slices), max(1, total_h // max(1, min_slice_height)))
-    if n_slices <= 1:
-        out_path = out_dir / "slice_001.jpg"
-        canvas.save(out_path, format="JPEG", quality=jpeg_quality, optimize=True)
-        return [(out_path, strip_spans[0][2], strip_spans[-1][2])]
-
-    w_s = min(200, canvas_w)
-    h_s = max(1, round(total_h * (w_s / canvas_w)))
-    gray = canvas.convert("L").resize((w_s, h_s), Image.Resampling.BILINEAR)
-    pixels = list(gray.getdata())
-    row_dark = [0] * h_s
-    for r in range(h_s):
-        row_start = r * w_s
-        cnt = 0
-        for c in range(w_s):
-            if pixels[row_start + c] < 230:
-                cnt += 1
-        row_dark[r] = cnt
-
-    scale_y = h_s / total_h
-    search_win = max(60, int(0.35 * total_h / n_slices))
-    cuts: list[int] = [0]
-    for k in range(1, n_slices):
-        prev_cut = cuts[-1]
-        ideal_y = round(k * total_h / n_slices)
-        lo_y = max(prev_cut + min_slice_height // 2, ideal_y - search_win)
-        hi_y = min(total_h - min_slice_height // 2, ideal_y + search_win)
-        if lo_y >= hi_y:
-            cuts.append(max(prev_cut + 50, min(total_h - 50, ideal_y)))
-            continue
-
-        r_lo = max(0, int(lo_y * scale_y))
-        r_hi = min(h_s - 1, int(hi_y * scale_y))
-        ideal_r = ideal_y * scale_y
-        runs: list[tuple[int, int]] = []
-        cur_r: int | None = None
-        for r in range(r_lo, r_hi + 1):
-            if (row_dark[r] / w_s) < 0.005:
-                if cur_r is None:
-                    cur_r = r
-            else:
-                if cur_r is not None:
-                    if r - cur_r >= 2:
-                        runs.append((cur_r, r))
-                    cur_r = None
-        if cur_r is not None and (r_hi + 1 - cur_r) >= 2:
-            runs.append((cur_r, r_hi + 1))
-
-        if runs:
-            best_run = max(runs, key=lambda rg: (rg[1] - rg[0], -abs((rg[0] + rg[1]) / 2.0 - ideal_r)))
-            cy_s = (best_run[0] + best_run[1]) / 2.0
-            cy = max(lo_y, min(hi_y, round(cy_s / scale_y)))
-        else:
-            cy = ideal_y
-        cuts.append(cy)
-    cuts.append(total_h)
-
-    results: list[tuple[Path, int, int]] = []
-    for idx in range(len(cuts) - 1):
-        y0 = max(0, cuts[idx] - (4 if idx > 0 else 0))
-        y1 = min(total_h, cuts[idx + 1] + (4 if idx + 1 < len(cuts) - 1 else 0))
-        if y1 - y0 < 20:
-            continue
-        overlapping = [p for sy0, sy1, p in strip_spans if sy1 > y0 and sy0 < y1]
-        fp = overlapping[0] if overlapping else strip_spans[0][2]
-        lp = overlapping[-1] if overlapping else strip_spans[-1][2]
-        out_path = out_dir / f"slice_{len(results) + 1:03d}.jpg"
-        canvas.crop((0, y0, canvas_w, y1)).save(out_path, format="JPEG", quality=jpeg_quality, optimize=True)
-        results.append((out_path, fp, lp))
-
-    return results
-
-
-def stitch_and_split_toc_images(
-    image_paths: list[Path],
-    out_dir: Path,
-    *,
-    target_slices: int = 32,
-    min_slice_height: int = 420,
-    jpeg_quality: int = 85,
-) -> list[tuple[Path, int, int]]:
-    pages: list[tuple[int, Image.Image]] = []
-    for p in image_paths:
-        m = re.search(r"(\d+)$", p.stem)
-        page_num = int(m.group(1)) if m else 1
-        with Image.open(p) as im:
-            pages.append((page_num, im.convert("RGB").copy()))
-    return stitch_and_split_toc_pages(
-        pages,
-        out_dir,
-        target_slices=target_slices,
-        min_slice_height=min_slice_height,
-        jpeg_quality=jpeg_quality,
-    )

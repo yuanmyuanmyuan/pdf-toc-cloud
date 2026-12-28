@@ -52,6 +52,14 @@ class PageSpan:
     printed_start: int
     printed_end: int
 
+    def __post_init__(self) -> None:
+        if (
+            min(self.phys_start, self.printed_start) < 1
+            or self.phys_end < self.phys_start
+            or self.phys_end - self.phys_start != self.printed_end - self.printed_start
+        ):
+            raise ValueError(f"无效等宽区间: {self}")
+
     @property
     def offset(self) -> int:
         return int(self.phys_start) - int(self.printed_start)
@@ -63,7 +71,12 @@ class PageSpan:
     def from_pair(cls, raw: Any) -> PageSpan:
         if isinstance(raw, PageSpan):
             return raw
-        if isinstance(raw, (list, tuple)) and len(raw) == 2 and isinstance(raw[0], (list, tuple)) and isinstance(raw[1], (list, tuple)):
+        if (
+            isinstance(raw, (list, tuple))
+            and len(raw) == 2
+            and isinstance(raw[0], (list, tuple))
+            and isinstance(raw[1], (list, tuple))
+        ):
             return cls(int(raw[0][0]), int(raw[0][1]), int(raw[1][0]), int(raw[1][1]))
         if isinstance(raw, (list, tuple)) and len(raw) == 4:
             return cls(int(raw[0]), int(raw[1]), int(raw[2]), int(raw[3]))
@@ -128,6 +141,8 @@ def analyze_span_gaps(spans: list[PageSpan], total_pages: int) -> list[dict[str,
                     "offset_to": curr.offset,
                 }
             )
+    if ordered[-1].phys_end < total_pages:
+        gaps.append({"kind": "trailing_gap", "phys_range": [ordered[-1].phys_end + 1, total_pages]})
     return gaps
 
 
@@ -162,18 +177,10 @@ def map_printed_page_in_spans(
     target = int(printed_page)
     for s in spans:
         if s.printed_start <= target <= s.printed_end:
-            return s.phys_start + (target - s.printed_start)
-
-    def _dist(s: PageSpan) -> tuple[int, int]:
-        if target < s.printed_start:
-            return (s.printed_start - target, 1)
-        return (target - s.printed_end, 0)
-
-    nearest = min(spans, key=_dist)
-    raw = target + nearest.offset
-    if max_phys is not None:
-        return max(min_phys, min(max_phys, raw))
-    return max(min_phys, raw)
+            phys = s.phys_start + (target - s.printed_start)
+            if phys >= min_phys and (max_phys is None or phys <= max_phys):
+                return phys
+    return None
 
 
 def extract_spans_from_page_map(page_map: dict[str, Any] | None) -> list[PageSpan]:
@@ -194,10 +201,10 @@ def map_toc_items_to_physical(
     start_phys: int = 1,
     toc_phys_pages: list[int | None] | None = None,
 ) -> list[tuple[int, str, int]]:
-    """Map ordered TOC items to physical pages via parameter-free Piecewise LNDS + physical causality + sandwich clamping."""
+    """Map ordered TOC items to physical pages via parameter-free Piecewise LNDS + physical causality; zero marks unresolved entries."""
     ordered_spans = merge_page_spans(spans)
     if not ordered_spans or not toc_items:
-        return []
+        return [(level, title, 0) for level, title, _ in toc_items]
 
     filtered = [s for s in ordered_spans if s.phys_end >= start_phys]
     if filtered:
@@ -219,10 +226,9 @@ def map_toc_items_to_physical(
             return s.phys_end > tp
         return True
 
-    # Piecewise LNDS: best[i][j] = (matched_count, -skipped_spans, -j) ending with item i Matched in span j
+    # Piecewise LNDS: best[i][j] = (matched_count, -span_switches, -j) ending with item i matched in span j
     best: list[list[tuple[int, int, int] | None]] = [[None] * m for _ in range(n)]
     parent: list[list[tuple[int, int] | None]] = [[None] * m for _ in range(n)]
-    # Running best across all k < i for each span j (enables O(1) cross-span transitions)
     best_in_span: list[tuple[tuple[int, int, int], int] | None] = [None] * m
 
     for i in range(n):
@@ -230,27 +236,25 @@ def map_toc_items_to_physical(
         for j in range(m):
             if not _span_allowed(i, j):
                 continue
-            cand_val: tuple[int, int, int] = (1, -j, -j)
+            cand_val: tuple[int, int, int] = (1, 0, -j)
             cand_prev: tuple[int, int] | None = None
 
-            # Cross-span transition from any earlier span prev_j < j
             for prev_j in range(j):
                 prev_best = best_in_span[prev_j]
                 if prev_best is None:
                     continue
-                (cnt, neg_skip, _), prev_k = prev_best
-                val = (cnt + 1, neg_skip - (j - prev_j - 1), -j)
+                (cnt, neg_switches, _), prev_k = prev_best
+                val = (cnt + 1, neg_switches - 1, -j)
                 if val > cand_val:
                     cand_val = val
                     cand_prev = (prev_k, prev_j)
 
-            # Same-span strictly non-decreasing transition: prev_k < i with r[prev_k] <= r[i]
             for prev_k in range(i):
                 prev_state = best[prev_k][j]
                 if prev_state is None or printed_pages[prev_k] > r:
                     continue
-                cnt, neg_skip, _ = prev_state
-                val = (cnt + 1, neg_skip, -j)
+                cnt, neg_switches, _ = prev_state
+                val = (cnt + 1, neg_switches, -j)
                 if val > cand_val:
                     cand_val = val
                     cand_prev = (prev_k, j)
@@ -264,7 +268,6 @@ def map_toc_items_to_physical(
                 if best_in_span[j] is None or cur_rec[0] > best_in_span[j][0]:
                     best_in_span[j] = cur_rec
 
-    # Backtrack globally optimal matched anchor chain
     best_end: tuple[tuple[int, int, int], int, int] | None = None
     for i in range(n):
         for j in range(m):
@@ -282,76 +285,67 @@ def map_toc_items_to_physical(
                 break
             cur_i, cur_j = prev_link
 
-    if not anchor_span:
-        # Degenerate fallback if no item matched any span
-        s0 = ordered_spans[0]
-        return [
-            (
-                int(lvl),
-                title,
-                max(1, min(total_pages, int(r) + s0.offset)) if (total_pages and total_pages > 0) else max(1, int(r) + s0.offset),
-            )
-            for lvl, title, r in toc_items
-        ]
-
-    anchor_indices = sorted(anchor_span.keys())
-    final_phys = [0] * n
-    for idx in anchor_indices:
-        s = ordered_spans[anchor_span[idx]]
-        final_phys[idx] = printed_pages[idx] + s.offset
-
-    # Rescue non-anchor items via Strategy A (same-span & cross-span boundary sandwich clamping)
-    for i in range(n):
-        if i in anchor_span:
-            continue
-        r = printed_pages[i]
-        tp = src_phys[i]
-        left_idx = next((k for k in range(i - 1, -1, -1) if k in anchor_span), None)
-        right_idx = next((k for k in range(i + 1, n) if k in anchor_span), None)
-
-        if left_idx is not None and right_idx is not None:
-            j_l, j_r = anchor_span[left_idx], anchor_span[right_idx]
-            s_l, s_r = ordered_spans[j_l], ordered_spans[j_r]
-            if j_l == j_r:
-                raw = r + s_l.offset
-                final_phys[i] = max(final_phys[left_idx], min(final_phys[right_idx], raw))
-            else:
-                # Cross-span boundary: belong to right volume's front/start or left volume's tail?
-                belongs_right = False
-                if tp is not None and tp > s_l.phys_end:
-                    belongs_right = True
-                elif tp is not None and tp <= s_l.phys_start and r >= printed_pages[left_idx]:
-                    belongs_right = False
-                else:
-                    belongs_right = r < printed_pages[left_idx]
-
-                if belongs_right:
-                    lo = min(s_l.phys_end + 1, final_phys[right_idx])
-                    hi = final_phys[right_idx]
-                    raw = r + s_r.offset
-                    final_phys[i] = max(lo, min(hi, raw))
-                else:
-                    lo = final_phys[left_idx]
-                    hi = max(lo, s_r.phys_start - 1)
-                    raw = r + s_l.offset
-                    final_phys[i] = max(lo, min(hi, raw))
-        elif right_idx is not None:
-            s_r = ordered_spans[anchor_span[right_idx]]
-            raw = r + s_r.offset
-            final_phys[i] = max(1, min(final_phys[right_idx], raw))
-        else:
-            assert left_idx is not None
-            s_l = ordered_spans[anchor_span[left_idx]]
-            raw = r + s_l.offset
-            final_phys[i] = max(final_phys[left_idx], raw)
-
     mapped: list[tuple[int, str, int]] = []
-    for (level, title, _r), phys in zip(toc_items, final_phys):
-        if total_pages is not None and total_pages > 0:
-            phys = max(1, min(total_pages, phys))
-        else:
-            phys = max(1, phys)
-        mapped.append((int(level), title, int(phys)))
+    for i, (level, title, printed) in enumerate(toc_items):
+        physical = 0
+        if i in anchor_span:
+            span = ordered_spans[anchor_span[i]]
+            physical = span.phys_start + int(printed) - span.printed_start
+            if physical < start_phys or (total_pages is not None and physical > total_pages):
+                physical = 0
+        mapped.append((level, title, physical))
+
+    for i, (level, title, physical) in enumerate(mapped):
+        if physical > 0:
+            continue
+        prev_i = max((k for k in anchor_span if k < i and mapped[k][2] > 0), default=None)
+        next_i = min((k for k in anchor_span if k > i and mapped[k][2] > 0), default=None)
+        printed = int(toc_items[i][2])
+        tp = src_phys[i]
+
+        if prev_i is not None and next_i is not None:
+            prev_span = ordered_spans[anchor_span[prev_i]]
+            next_span = ordered_spans[anchor_span[next_i]]
+            if prev_span.offset == next_span.offset:
+                cand_phys = printed + prev_span.offset
+                if (
+                    mapped[prev_i][2] <= cand_phys <= mapped[next_i][2]
+                    and cand_phys >= start_phys
+                    and (total_pages is None or cand_phys <= total_pages)
+                ):
+                    mapped[i] = (level, title, cand_phys)
+            else:
+                prev_j, next_j = anchor_span[prev_i], anchor_span[next_i]
+                cand_spans = sorted(
+                    [*ordered_spans[prev_j + 1 : next_j], next_span, prev_span],
+                    key=lambda sp: min(abs(printed - sp.printed_start), abs(printed - sp.printed_end)),
+                )
+                for sp in cand_spans:
+                    cand_phys = printed + sp.offset
+                    if (
+                        mapped[prev_i][2] < cand_phys < mapped[next_i][2]
+                        and cand_phys >= start_phys
+                        and (total_pages is None or cand_phys <= total_pages)
+                    ):
+                        mapped[i] = (level, title, cand_phys)
+                        break
+        elif prev_i is None and next_i is not None:
+            next_span = ordered_spans[anchor_span[next_i]]
+            cand_phys = printed + next_span.offset
+            if (
+                start_phys <= cand_phys <= mapped[next_i][2]
+                and (total_pages is None or cand_phys <= total_pages)
+                and (tp is None or cand_phys > tp)
+            ):
+                mapped[i] = (level, title, cand_phys)
+        elif prev_i is not None and next_i is None:
+            prev_span = ordered_spans[anchor_span[prev_i]]
+            cand_phys = printed + prev_span.offset
+            if (
+                mapped[prev_i][2] <= cand_phys
+                and (total_pages is None or cand_phys <= total_pages)
+            ):
+                mapped[i] = (level, title, cand_phys)
     return mapped
 
 
@@ -364,6 +358,32 @@ class TocEntry:
 
     def to_list(self) -> list[int | str | None]:
         return [int(self.level), self.title, self.page]
+
+
+def resolve_missing_pages_with_phys(
+    entries: list[TocEntry],
+) -> tuple[list[tuple[int, str, int]], list[int | None]]:
+    """Fill missing parent page numbers from the first descendant, preserving parallel toc_phys."""
+    items: list[tuple[int, str, int]] = []
+    phys_list: list[int | None] = []
+    for i, entry in enumerate(entries):
+        page = entry.page
+        if page is None:
+            for child in entries[i + 1 :]:
+                if child.level <= entry.level:
+                    break
+                if child.page is not None:
+                    page = child.page
+                    break
+        if page is None:
+            continue
+        items.append((int(entry.level), entry.title, int(page)))
+        phys_list.append(entry.toc_phys)
+    return items, phys_list
+
+
+def resolve_missing_pages(entries: list[TocEntry]) -> list[tuple[int, str, int]]:
+    return resolve_missing_pages_with_phys(entries)[0]
 
 
 @dataclass
@@ -379,6 +399,7 @@ class PdfJobResult:
     needs_process: bool
     error: str | None = None
     work_dir: str | None = None
+    route: str = ""
 
 
 @dataclass(frozen=True)
@@ -388,27 +409,15 @@ class RenderProfile:
     scale: float = 1.6
 
 
-@dataclass(frozen=True)
-class VolumeSpec:
-    volume_index: int
-    toc_start: int
-    toc_end: int
-    body_start: int
-    body_end: int
-    anchor_offset: int
-
-
 @dataclass
 class BookSpec:
     pdf_path: str
     total_pages: int
     status: str  # "PASS" | "SKIP" | "REJECT"
     reason: str = ""
-    is_multivolume: bool = False
-    learned_slots: tuple[str, ...] = ("TOP", "BOTTOM")
     render_profile: RenderProfile = field(default_factory=RenderProfile)
-    volumes: list[VolumeSpec] = field(default_factory=list)
-    page_map_file: str = "page_map.json"
+    route: str = ""
+    route_reason: str = ""
     page_map_data: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     toc_count: int = 0
@@ -421,11 +430,9 @@ class BookSpec:
             "total_pages": int(self.total_pages),
             "status": self.status,
             "reason": self.reason,
-            "is_multivolume": bool(self.is_multivolume),
-            "learned_slots": list(self.learned_slots),
             "render_profile": asdict(self.render_profile),
-            "volumes": [asdict(v) for v in self.volumes],
-            "page_map_file": self.page_map_file,
+            "route": self.route,
+            "route_reason": self.route_reason,
             "page_map_data": self.page_map_data,
             "warnings": list(self.warnings),
             "toc_count": int(self.toc_count),
@@ -441,27 +448,14 @@ class BookSpec:
             max_width=int(rp_raw.get("max_width", 1400)),
             scale=float(rp_raw.get("scale", 1.6)),
         )
-        vols = [
-            VolumeSpec(
-                volume_index=int(v["volume_index"]),
-                toc_start=int(v["toc_start"]),
-                toc_end=int(v["toc_end"]),
-                body_start=int(v["body_start"]),
-                body_end=int(v["body_end"]),
-                anchor_offset=int(v["anchor_offset"]),
-            )
-            for v in (data.get("volumes") or [])
-        ]
         return cls(
             pdf_path=str(data.get("pdf_path", "")),
             total_pages=int(data.get("total_pages", 0)),
             status=str(data.get("status", "REJECT")),
             reason=str(data.get("reason", "")),
-            is_multivolume=bool(data.get("is_multivolume", False)),
-            learned_slots=tuple(str(s) for s in (data.get("learned_slots") or ("TOP", "BOTTOM"))),
             render_profile=rp,
-            volumes=vols,
-            page_map_file=str(data.get("page_map_file", "page_map.json")),
+            route=str(data.get("route", "")),
+            route_reason=str(data.get("route_reason", "")),
             page_map_data=dict(data.get("page_map_data") or {}),
             warnings=list(data.get("warnings") or []),
             toc_count=int(data.get("toc_count", 0)),
@@ -477,25 +471,6 @@ class BookSpec:
     @classmethod
     def load(cls, path: Path) -> BookSpec:
         return cls.from_dict(json.loads(path.read_text(encoding="utf-8")))
-
-    def get_volume(self, volume_index: int) -> VolumeSpec:
-        for v in self.volumes:
-            if v.volume_index == volume_index:
-                return v
-        raise KeyError(f"Volume {volume_index} not found in BookSpec")
-
-    def map_printed_to_physical(self, volume_index: int, printed_page: int) -> int | None:
-        if self.total_pages <= 0:
-            return None
-        vol = self.get_volume(volume_index)
-        if not self.is_multivolume:
-            resolved = resolve_printed_page(self.page_map_data, int(printed_page))
-            if resolved is not None and 1 <= resolved <= self.total_pages:
-                return resolved
-            raw = int(printed_page) + int(vol.anchor_offset)
-            return max(1, min(self.total_pages, raw))
-        raw = int(printed_page) + int(vol.anchor_offset)
-        return max(vol.body_start, min(vol.body_end, raw))
 
 
 def load_page_map(path: Path) -> dict[str, Any]:

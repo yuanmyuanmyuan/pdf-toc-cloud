@@ -14,7 +14,16 @@ import webbrowser
 
 from pdf_toc_cloud.frontend.web_state import WebAppController
 
-WEB_STATIC_DIR = Path(__file__).resolve().parent / "web_static"
+def _resolve_web_static_dir() -> Path:
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bundled = Path(meipass) / "pdf_toc_cloud" / "frontend" / "web_static"
+        if bundled.is_dir():
+            return bundled
+    return Path(__file__).resolve().parent / "web_static"
+
+
+WEB_STATIC_DIR = _resolve_web_static_dir()
 
 _MIME_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -251,6 +260,12 @@ def create_web_server(
                 if path == "/api/open-path":
                     controller.open_path_in_os(str(body.get("path", "")))
                     self._send_json({"ok": True})
+                    return
+                if path.startswith("/api/books/") and path.endswith("/retry-complex"):
+                    book_id_raw = path[len("/api/books/") : -len("/retry-complex")].strip("/")
+                    book_id = int(book_id_raw)
+                    snap = controller.retry_book_complex(book_id)
+                    self._send_json(snap)
                     return
                 self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
             except (ValueError, FileNotFoundError, KeyError) as exc:

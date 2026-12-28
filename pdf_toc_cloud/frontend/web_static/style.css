@@ -570,6 +570,22 @@ input:focus, select:focus {
   color: #374151;
 }
 
+.inspector-alerts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--warn-soft);
+  border: 1px solid #fde68a;
+  color: #92400e;
+  font-size: 12px;
+}
+
+.alert-item {
+  line-height: 1.45;
+}
+
 .inspector-section {
   display: flex;
   flex-direction: column;

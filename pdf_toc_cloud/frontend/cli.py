@@ -5,23 +5,22 @@ import os
 import sys
 from pathlib import Path
 
-from pdf_toc_cloud.frontend.config import (
+from ..core.scheduler import run_batch
+from ..frontend.config import (
     DEFAULT_API_BASE,
     DEFAULT_LLM_TIMEOUT_SEC,
     DEFAULT_STAGE1_MODEL,
-    DEFAULT_STAGE2_MODEL,
-    VALID_S2_MODES,
+    VALID_PIPELINE_MODES,
     load_api_config,
-    make_llm_callers,
-    normalize_s2_mode,
+    make_llm_caller,
+    normalize_pipeline_mode,
     resolve_concurrency,
 )
-from pdf_toc_cloud.frontend.reporting import (
+from ..frontend.reporting import (
     book_work_dir,
     find_duplicate_output_names,
     output_pdf_path,
 )
-from pdf_toc_cloud.core.scheduler import run_batch
 
 
 def ensure_utf8_runtime() -> None:
@@ -47,14 +46,19 @@ def ensure_utf8_runtime() -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m pdf_toc_cloud",
-        description="PDF 目录两阶段识别工具（不传参数时启动图形界面，传入 --input/--output 时以无界面命令行模式运行）",
+        description="PDF 目录识别工具（不传参数时启动图形界面，传入 --input/--output 时以无界面命令行模式运行）",
     )
     parser.add_argument("--input", "-i", help="单本 PDF 路径或待处理 PDF 根目录（CLI 模式）")
     parser.add_argument("--output", "-o", help="输出根目录（CLI 模式必填）")
-    parser.add_argument("--config", "-c", help="llm.json 配置文件路径（默认读取当前目录或包目录的 llm.json）")
+    parser.add_argument("--config", "-c", help="llm.json 配置文件路径（默认读取包目录或工作目录的 llm.json）")
     parser.add_argument("--force", action="store_true", help="强制清除已有目录并重新识别")
-    parser.add_argument("--triage-only", action="store_true", help="仅运行阶段一（安全预检与 BookSpec 输出，0 大模型调用）")
-    parser.add_argument("--s2-mode", choices=VALID_S2_MODES, help="二阶段审查模式：off（跳过）、auto（按需）、always（必跑）")
+    parser.add_argument("--triage-only", action="store_true", help="仅运行本地预检与 BookSpec 输出（0 大模型调用）")
+    parser.add_argument(
+        "--mode",
+        choices=VALID_PIPELINE_MODES,
+        default=None,
+        help="处理模式：auto 自动检测分流（默认）；simple 简单快车道（单偏移+切片并发）；complex 复杂多区间模式",
+    )
     parser.add_argument("--no-keep-intermediates", action="store_true", help="处理完成后不保留附件中间件目录")
     parser.add_argument("--browser", action="store_true", help="在系统浏览器中打开新版 Web 界面")
     parser.add_argument("--no-open", action="store_true", help="仅启动本地 Web 服务不自动打开窗口（适合无桌面/SSH 远程）")
@@ -107,26 +111,10 @@ def run_cli(args: argparse.Namespace) -> int:
     api_base = str(cfg.get("api_base", DEFAULT_API_BASE))
     api_key = str(cfg.get("api_key", ""))
     model = str(cfg.get("model", DEFAULT_STAGE1_MODEL))
-    content_api_base = str(cfg.get("content_api_base", api_base))
-    content_api_key = str(cfg.get("content_api_key", api_key))
-    content_model = str(cfg.get("content_model", DEFAULT_STAGE2_MODEL))
     timeout_sec = int(cfg.get("llm_timeout_sec", DEFAULT_LLM_TIMEOUT_SEC) or DEFAULT_LLM_TIMEOUT_SEC)
     concurrency = resolve_concurrency(cfg)
-    toc_range_mode = str(cfg.get("toc_range_mode", "auto") or "auto")
-    s2_mode = normalize_s2_mode(getattr(args, "s2_mode", None) or cfg.get("s2_mode"))
+    pipeline_mode = normalize_pipeline_mode(getattr(args, "mode", None) or cfg.get("pipeline_mode"))
     retain = not args.no_keep_intermediates
-
-    def _callers(work_dir: Path):
-        return make_llm_callers(
-            work_dir,
-            api_base=api_base,
-            api_key=api_key,
-            model=model,
-            content_api_base=content_api_base,
-            content_api_key=content_api_key,
-            content_model=content_model,
-            timeout_sec=timeout_sec,
-        )
 
     targets = [
         (
@@ -138,13 +126,17 @@ def run_cli(args: argparse.Namespace) -> int:
         for pdf in pdfs
     ]
 
+    if not triage_only and any(pdf.resolve() == out_pdf.resolve() for pdf, _, out_pdf, _ in targets):
+        print("[错误] 输入文件与输出文件路径相同，为保护源文件请选择不同的输出根目录", file=sys.stderr)
+        return 2
+
     jobs = run_batch(
         targets,
-        call_llm_factory=lambda wd: _callers(wd)[0],
-        call_content_llm_factory=lambda wd: _callers(wd)[1],
+        call_llm_factory=lambda wd: make_llm_caller(
+            wd, api_base=api_base, api_key=api_key, model=model, timeout_sec=timeout_sec
+        ),
         force=bool(args.force),
-        toc_range_mode=toc_range_mode,
-        s2_mode=s2_mode,
+        pipeline_mode=pipeline_mode,
         triage_only=triage_only,
         retain_intermediates=retain,
         max_workers=concurrency,

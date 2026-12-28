@@ -3,43 +3,50 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
-from pdf_toc_cloud.processing.llm_client import append_llm_trace, chat_with_images
+from ..processing.llm_client import append_llm_trace, chat_with_images
 
 DEFAULT_API_BASE = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 DEFAULT_STAGE1_MODEL = "qwen3-vl-plus"
-DEFAULT_STAGE2_MODEL = "qwen3.7-flash"
 DEFAULT_LLM_TIMEOUT_SEC = 900
 DEFAULT_GLOBAL_CONCURRENCY = 32
-DEFAULT_S2_MODE = "auto"
-DEFAULT_TOC_RANGE_MODE = "auto"
-VALID_S2_MODES = ("off", "auto", "always")
+DEFAULT_PIPELINE_MODE = "auto"
+VALID_PIPELINE_MODES = ("auto", "simple", "complex")
 
 DEFAULT_CONFIG: dict[str, object] = {
     "api_base": DEFAULT_API_BASE,
     "api_key": "",
     "model": DEFAULT_STAGE1_MODEL,
-    "content_api_base": DEFAULT_API_BASE,
-    "content_api_key": "",
-    "content_model": DEFAULT_STAGE2_MODEL,
-    "s2_mode": DEFAULT_S2_MODE,
-    "toc_range_mode": DEFAULT_TOC_RANGE_MODE,
+    "pipeline_mode": DEFAULT_PIPELINE_MODE,
     "global_concurrency": DEFAULT_GLOBAL_CONCURRENCY,
     "llm_timeout_sec": DEFAULT_LLM_TIMEOUT_SEC,
     "retain_intermediates": True,
 }
 
 
-def normalize_s2_mode(value: object, default: str = DEFAULT_S2_MODE) -> str:
+def normalize_pipeline_mode(value: object, default: str = DEFAULT_PIPELINE_MODE) -> str:
     mode = str(value or "").strip().lower()
-    return mode if mode in VALID_S2_MODES else default
+    return mode if mode in VALID_PIPELINE_MODES else default
+
 
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 CORE_DIR = PACKAGE_ROOT / "core"
-ACTIVE_LLM_CONFIG_PATH = CORE_DIR / "llm.json"
-LLM_DATA_DIR = CORE_DIR / "llm_data"
+
+
+def _resolve_runtime_config_root() -> Path:
+    if getattr(sys, "frozen", False):
+        if sys.platform == "darwin":
+            return Path.home() / ".pdf_toc_cloud"
+        return Path(sys.executable).resolve().parent
+    return CORE_DIR
+
+
+RUNTIME_CONFIG_DIR = _resolve_runtime_config_root()
+ACTIVE_LLM_CONFIG_PATH = RUNTIME_CONFIG_DIR / "llm.json"
+LLM_DATA_DIR = RUNTIME_CONFIG_DIR / "llm_data"
 BACKUP_LLM_CONFIG_PATH = LLM_DATA_DIR / "backup_llm.json"
 _INVALID_FILENAME_RE = re.compile(r'[\\/:*?"<>|]+')
 
@@ -79,7 +86,7 @@ def _candidate_config_paths() -> list[Path]:
 
 
 def load_api_config(config_path: Path | None = None) -> dict[str, object]:
-    """Load stage-1, stage-2, and runtime config, filling any missing fields with DEFAULT_CONFIG."""
+    """Load VLM and runtime config, filling any missing fields with DEFAULT_CONFIG."""
     candidates = [config_path] if config_path is not None else _candidate_config_paths()
     loaded: dict[str, object] = {}
     source: str | None = None
@@ -94,16 +101,7 @@ def load_api_config(config_path: Path | None = None) -> dict[str, object]:
         if not isinstance(raw, dict):
             continue
         got_any = False
-        for key in (
-            "api_base",
-            "api_key",
-            "model",
-            "content_api_base",
-            "content_api_key",
-            "content_model",
-            "toc_range_mode",
-            "s2_mode",
-        ):
+        for key in ("api_base", "api_key", "model", "pipeline_mode"):
             v = raw.get(key)
             if isinstance(v, str) and v.strip():
                 loaded.setdefault(key, v.strip())
@@ -122,7 +120,7 @@ def load_api_config(config_path: Path | None = None) -> dict[str, object]:
 
     cfg: dict[str, object] = dict(DEFAULT_CONFIG)
     cfg.update(loaded)
-    cfg["s2_mode"] = normalize_s2_mode(cfg.get("s2_mode"))
+    cfg["pipeline_mode"] = normalize_pipeline_mode(cfg.get("pipeline_mode"))
     cfg["global_concurrency"] = resolve_concurrency(loaded, default=DEFAULT_GLOBAL_CONCURRENCY)
     if source:
         cfg["_source"] = source
@@ -142,14 +140,10 @@ def save_api_config(
     api_base: str,
     api_key: str,
     model: str,
-    content_api_base: str,
-    content_api_key: str,
-    content_model: str,
     llm_timeout_sec: int,
     retain_intermediates: bool,
     global_concurrency: int | None = None,
-    s2_mode: str = DEFAULT_S2_MODE,
-    toc_range_mode: str = DEFAULT_TOC_RANGE_MODE,
+    pipeline_mode: str = DEFAULT_PIPELINE_MODE,
     target_path: Path | None = None,
 ) -> Path:
     p = target_path or ACTIVE_LLM_CONFIG_PATH
@@ -167,39 +161,31 @@ def save_api_config(
             "api_base": api_base.strip() or DEFAULT_API_BASE,
             "api_key": api_key.strip(),
             "model": model.strip() or DEFAULT_STAGE1_MODEL,
-            "content_api_base": content_api_base.strip() or DEFAULT_API_BASE,
-            "content_api_key": content_api_key.strip(),
-            "content_model": content_model.strip() or DEFAULT_STAGE2_MODEL,
-            "s2_mode": normalize_s2_mode(s2_mode),
-            "toc_range_mode": (toc_range_mode or DEFAULT_TOC_RANGE_MODE).strip().lower(),
-            "global_concurrency": int(global_concurrency) if (global_concurrency and global_concurrency > 0) else DEFAULT_GLOBAL_CONCURRENCY,
+            "pipeline_mode": normalize_pipeline_mode(pipeline_mode),
+            "global_concurrency": int(global_concurrency)
+            if (global_concurrency and global_concurrency > 0)
+            else DEFAULT_GLOBAL_CONCURRENCY,
             "llm_timeout_sec": int(llm_timeout_sec),
             "retain_intermediates": bool(retain_intermediates),
         }
     )
-    for transient_path_key in ("pdf", "input_dir", "out_dir"):
-        cfg.pop(transient_path_key, None)
+    for transient_key in ("pdf", "input_dir", "out_dir", "s2_mode", "toc_range_mode", "content_api_base", "content_api_key", "content_model"):
+        cfg.pop(transient_key, None)
     p.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
     return p
 
 
-def make_llm_callers(
+def make_llm_caller(
     work_dir: Path,
     *,
     api_base: str,
     api_key: str,
     model: str,
-    content_api_base: str,
-    content_api_key: str,
-    content_model: str,
     timeout_sec: int,
-) -> tuple[Callable[[str, str, list[Path]], str], Callable[[str, str, list[Path]], str]]:
+) -> Callable[[str, str, list[Path]], str]:
     trace_path = work_dir / "llm_trace.md"
 
-    def _invoke(
-        base: str,
-        key: str,
-        mdl: str,
+    def call_llm(
         stage: str,
         prompt: str,
         image_paths: list[Path],
@@ -207,6 +193,9 @@ def make_llm_callers(
         system_prompt: str | None = None,
         json_mode: bool = True,
     ) -> str:
+        base = api_base.strip()
+        key = api_key.strip()
+        mdl = model.strip()
         try:
             reply = chat_with_images(
                 api_base=base,
@@ -243,47 +232,4 @@ def make_llm_callers(
         )
         return reply
 
-    def call_llm(
-        stage: str,
-        prompt: str,
-        image_paths: list[Path],
-        *,
-        system_prompt: str | None = None,
-        json_mode: bool = True,
-    ) -> str:
-        return _invoke(
-            api_base.strip(),
-            api_key.strip(),
-            model.strip(),
-            stage,
-            prompt,
-            image_paths,
-            system_prompt=system_prompt,
-            json_mode=json_mode,
-        )
-
-    def call_content_llm(
-        stage: str,
-        prompt: str,
-        image_paths: list[Path],
-        *,
-        system_prompt: str | None = None,
-        json_mode: bool = True,
-    ) -> str:
-        c_base = content_api_base.strip()
-        c_key = content_api_key.strip()
-        c_model = content_model.strip()
-        if not c_base or not c_key or not c_model:
-            raise RuntimeError("请完整填写二阶段API地址、API密钥和模型")
-        return _invoke(
-            c_base,
-            c_key,
-            c_model,
-            stage,
-            prompt,
-            image_paths,
-            system_prompt=system_prompt,
-            json_mode=json_mode,
-        )
-
-    return call_llm, call_content_llm
+    return call_llm

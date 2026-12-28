@@ -5,10 +5,11 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from pdf_toc_cloud.entry.attachments import clean_target_attachments_in_place
-from pdf_toc_cloud.entry.triage import run_triage
-from pdf_toc_cloud.core.models import BookSpec, PdfJobResult, StageTimer
-from pdf_toc_cloud.processing.pipeline import LlmCallable, run_pipeline
+from ..core.models import BookSpec, PdfJobResult, StageTimer
+from ..entry.attachments import clean_target_attachments_in_place
+from ..entry.triage import run_triage
+from ..processing.llm_client import configure_concurrency
+from ..processing.pipeline import LlmCallable, run_pipeline
 
 
 Logger = Callable[[str], None]
@@ -19,10 +20,8 @@ def run_batch(
     targets: list[tuple[Path, str, Path, Path]],
     *,
     call_llm_factory: Callable[[Path], LlmCallable],
-    call_content_llm_factory: Callable[[Path], LlmCallable],
     force: bool = False,
-    toc_range_mode: str = "auto",
-    s2_mode: str = "auto",
+    pipeline_mode: str = "auto",
     triage_only: bool = False,
     retain_intermediates: bool = True,
     max_workers: int = 32,
@@ -34,7 +33,8 @@ def run_batch(
     on_book_skip: Callable[[int, int, Path, BookSpec], None] | None = None,
     on_book_fail: Callable[[int, int, Path, Exception], None] | None = None,
 ) -> list[PdfJobResult]:
-    """Batch scheduler for cloud edition: triage (with optional cloud anchor) -> pipeline."""
+    """Batch scheduler: pure local triage -> unified pipeline (auto/simple/complex)."""
+    configure_concurrency(max_workers)
     log = logger or (lambda _m: None)
     results: list[PdfJobResult] = []
     total = len(targets)
@@ -47,13 +47,15 @@ def run_batch(
 
         t0 = time.perf_counter()
         timer = StageTimer()
+        same_path = pdf_path.resolve() == out_pdf.resolve()
+        existed_before = out_pdf.exists()
         try:
-            call_llm = None if triage_only else call_llm_factory(work_dir)
+            if not triage_only and same_path:
+                raise ValueError(f"输入与输出路径相同，已拦截以保护源文件: {pdf_path}")
             with timer.stage("triage"):
                 spec = run_triage(
                     pdf_path=pdf_path,
                     work_dir=work_dir,
-                    call_llm=call_llm,
                     force=force,
                     logger=log,
                     should_stop=should_stop,
@@ -108,15 +110,14 @@ def run_batch(
                     removed = clean_target_attachments_in_place(pdf_path)
             else:
                 removed = 0
+
             out_pdf.parent.mkdir(parents=True, exist_ok=True)
             job, summary = run_pipeline(
                 spec,
                 out_pdf=out_pdf,
                 work_dir=work_dir,
                 call_llm=call_llm_factory(work_dir),
-                call_content_llm=call_content_llm_factory(work_dir),
-                toc_range_mode=toc_range_mode,
-                s2_mode=s2_mode,
+                pipeline_mode=pipeline_mode,
                 max_workers=max_workers,
                 logger=log,
                 should_stop=should_stop,
@@ -137,12 +138,7 @@ def run_batch(
             results.append(job)
         except Exception as exc:
             if not triage_only:
-                if out_pdf.exists():
-                    try:
-                        out_pdf.unlink()
-                    except Exception:
-                        pass
-                if pdf_path.exists() and pdf_path.resolve() != out_pdf.resolve():
+                if not same_path and not existed_before and not out_pdf.exists() and pdf_path.exists():
                     try:
                         out_pdf.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(pdf_path, out_pdf)
@@ -162,7 +158,7 @@ def run_batch(
             results.append(
                 PdfJobResult(
                     source=str(pdf_path),
-                    output=str(out_pdf) if (not triage_only and out_pdf.exists()) else None,
+                    output=str(out_pdf) if (not triage_only and not same_path and out_pdf.exists()) else None,
                     relative=rel_path,
                     status="failed",
                     page_count=0,

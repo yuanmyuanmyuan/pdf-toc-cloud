@@ -13,11 +13,28 @@ import requests
 from requests.adapters import HTTPAdapter
 
 _TRACE_WRITE_LOCK = threading.Lock()
-_GLOBAL_API_SEMAPHORE = threading.BoundedSemaphore(32)
+_CONCURRENCY_LOCK = threading.Lock()
+_GLOBAL_CONCURRENCY_LIMIT = 32
+_GLOBAL_API_SEMAPHORE = threading.BoundedSemaphore(_GLOBAL_CONCURRENCY_LIMIT)
 _HTTP_SESSION = requests.Session()
 _HTTP_ADAPTER = HTTPAdapter(pool_connections=36, pool_maxsize=36)
 _HTTP_SESSION.mount("https://", _HTTP_ADAPTER)
 _HTTP_SESSION.mount("http://", _HTTP_ADAPTER)
+
+
+def configure_concurrency(limit: int) -> None:
+    """Update the process-wide LLM concurrency semaphore and HTTP connection pool size."""
+    global _GLOBAL_CONCURRENCY_LIMIT, _GLOBAL_API_SEMAPHORE, _HTTP_ADAPTER
+    target = max(1, int(limit or 1))
+    with _CONCURRENCY_LOCK:
+        if target == _GLOBAL_CONCURRENCY_LIMIT:
+            return
+        _GLOBAL_CONCURRENCY_LIMIT = target
+        _GLOBAL_API_SEMAPHORE = threading.BoundedSemaphore(target)
+        pool_size = max(target + 4, 16)
+        _HTTP_ADAPTER = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+        _HTTP_SESSION.mount("https://", _HTTP_ADAPTER)
+        _HTTP_SESSION.mount("http://", _HTTP_ADAPTER)
 
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", flags=re.I | re.S)
@@ -116,7 +133,9 @@ def chat_with_images(
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
     for p in image_paths:
-        content.append({"type": "image_url", "image_url": {"url": image_to_data_url(p)}})
+        # Anchor sheets (both round probes and toc rechecks) are already sized for small printed digits.
+        url_data = image_to_data_url(p, max_side=0) if p.match("anchor_*_b*.jpg") else image_to_data_url(p)
+        content.append({"type": "image_url", "image_url": {"url": url_data}})
 
     messages: list[dict[str, Any]] = []
     if system_prompt and system_prompt.strip():

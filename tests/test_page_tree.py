@@ -6,11 +6,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
-ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT.parent))
-tree = importlib.import_module(ROOT.name + ".processing.page_tree")
-pipeline = importlib.import_module(ROOT.name + ".processing.pipeline")
-cli = importlib.import_module(ROOT.name + ".frontend.cli")
+from pdf_toc_cloud.processing import page_tree as tree
+from pdf_toc_cloud.processing import pipeline
+from pdf_toc_cloud.frontend import cli
 
 
 def packet(rows):
@@ -20,8 +18,10 @@ def packet(rows):
 class PageTreeTests(unittest.TestCase):
     def test_modes(self):
         parser = cli.build_parser()
-        self.assertEqual(parser.parse_args([]).toc_mode, "slices")
-        self.assertEqual(parser.parse_args(["--toc-mode", "pages"]).toc_mode, "pages")
+        self.assertIsNone(parser.parse_args([]).mode)
+        self.assertEqual(parser.parse_args(["--mode", "simple"]).mode, "simple")
+        self.assertEqual(parser.parse_args(["--mode", "complex"]).mode, "complex")
+        self.assertEqual(parser.parse_args(["--mode", "auto"]).mode, "auto")
 
     def test_chain_beyond_four(self):
         pages = [
@@ -48,24 +48,36 @@ class PageTreeTests(unittest.TestCase):
         self.assertIsNone(meta["alignment"][0]["printed"])
 
     def check_pdf(self, pages, expected):
-        with tempfile.TemporaryDirectory(dir=ROOT) as td:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            src = root/"source.pdf"
+            src = root / "source.pdf"
             with pipeline.fitz.open() as doc:
                 for _ in range(12):
                     doc.new_page(width=240, height=320)
                 doc.save(src)
-            spec = pipeline.BookSpec(str(src),12,"PASS",page_map_data={"spans":[[[3,12],[1,10]]]})
+            spec = pipeline.BookSpec(str(src), 12, "PASS")
+            pm = {"spans": [[[3, 12], [1, 10]]], "toc_candidates": [[1, 2]], "gaps": []}
+
             def vision(label, prompt, paths):
-                return packet(pages[int(paths[0].stem.split("_")[-1])-1])
-            review = Mock(side_effect=AssertionError("整页模式不应调用文本审查"))
-            pipeline.run_pipeline(spec, out_pdf=root/"out.pdf", work_dir=root/"work",
-                                  call_llm=vision, call_content_llm=review, toc_range_mode="direct",
-                                  toc_mode="pages", s2_mode="always", max_workers=2)
-            review.assert_not_called()
-            with pipeline.fitz.open(root/"out.pdf") as doc:
+                return packet(pages[int(paths[0].stem.split("_")[-1]) - 1])
+
+            with (
+                patch.object(pipeline, "build_cloud_page_map", return_value=pm),
+                patch.object(pipeline, "locate_toc_pages_across_gaps", return_value=([1, 2], [[1, 2]])),
+            ):
+                pipeline.run_pipeline(
+                    spec,
+                    out_pdf=root / "out.pdf",
+                    work_dir=root / "work",
+                    call_llm=vision,
+                    pipeline_mode="complex",
+                    max_workers=2,
+                )
+            with pipeline.fitz.open(root / "out.pdf") as doc:
                 self.assertEqual(doc.get_toc(), expected)
-            return json.loads((root/"work"/"toc_result.json").read_text(encoding="utf8"))
+            return json.loads((root / "work" / "toc_result.json").read_text(encoding="utf8"))
 
     def test_unnumbered_continuation(self):
         result = self.check_pdf([[[1,None,"经典力学",1],[2,None,"运动学",2]],
