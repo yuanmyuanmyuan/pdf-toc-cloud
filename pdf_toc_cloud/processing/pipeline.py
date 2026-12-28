@@ -269,6 +269,7 @@ def run_pipeline(
                 out_dir=work_dir,
                 call_llm=call_llm,
                 max_workers=max_workers,
+                known_toc_pages=pm_data.get("toc_marks"),
             )
         log(f"[云端网格定位] 扫描候选区间={candidates} -> 目录范围={toc_ranges} (共 {len(toc_pages)} 页)")
         if not toc_pages:
