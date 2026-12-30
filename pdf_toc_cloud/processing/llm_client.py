@@ -151,6 +151,8 @@ def chat_with_images(
             payload["thinking"] = {"type": "enabled" if enable_thinking else "disabled"}
         elif "dashscope" in base_lower:
             payload["enable_thinking"] = enable_thinking
+        elif not enable_thinking:
+            payload["reasoning_effort"] = "none"
 
     attempts = max(1, int(max_retries))
     last_exc: Exception | None = None
@@ -172,6 +174,16 @@ def chat_with_images(
 
         if resp.status_code == 400 and "response_format" in payload and "response_format" in (resp.text or "").lower():
             payload.pop("response_format", None)
+            resp = _post_chat_request(
+                url,
+                headers,
+                payload,
+                timeout_sec=timeout_sec,
+                use_global_semaphore=use_global_semaphore,
+            )
+
+        if resp.status_code == 400 and "reasoning_effort" in payload and "reasoning_effort" in (resp.text or "").lower():
+            payload.pop("reasoning_effort", None)
             resp = _post_chat_request(
                 url,
                 headers,
