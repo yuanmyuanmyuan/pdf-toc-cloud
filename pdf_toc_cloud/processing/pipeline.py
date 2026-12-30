@@ -271,6 +271,20 @@ def run_pipeline(
                 max_workers=max_workers,
                 known_toc_pages=pm_data.get("toc_marks"),
             )
+        # Safety-net: extend each located TOC range by +1 page if still inside the same candidate gap,
+        # so sparse last TOC pages missed by thumbnail grids are still inspected by page_tree.
+        if toc_ranges and candidates:
+            toc_page_set = set(toc_pages)
+            extended_ranges: list[tuple[int, int]] = []
+            for s, e in toc_ranges:
+                nxt = e + 1
+                if nxt not in toc_page_set and any(cs <= e and nxt <= ce for cs, ce in candidates):
+                    toc_page_set.add(nxt)
+                    extended_ranges.append((s, nxt))
+                else:
+                    extended_ranges.append((s, e))
+            toc_pages = sorted(toc_page_set)
+            toc_ranges = merge_ranges(extended_ranges)
         log(f"[云端网格定位] 扫描候选区间={candidates} -> 目录范围={toc_ranges} (共 {len(toc_pages)} 页)")
         if not toc_pages:
             raise RuntimeError("未定位到有效目录页范围")
@@ -354,7 +368,11 @@ def run_pipeline(
                 "unresolved": unresolved,
                 "physical_items": [list(item) for item in mapped_for_check if item[2]],
                 **(
-                    {"alignment": review_meta["alignment"], "empty_pages": review_meta["empty_pages"]}
+                    {
+                        "alignment": review_meta["alignment"],
+                        "empty_pages": review_meta["empty_pages"],
+                        "failed_pages": review_meta.get("failed_pages", []),
+                    }
                     if route == "complex" and "alignment" in review_meta
                     else {}
                 ),

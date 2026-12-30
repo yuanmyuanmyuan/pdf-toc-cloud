@@ -364,7 +364,7 @@ def stitch_and_split_toc_pages(
     out_dir: Path,
     *,
     target_slices: int = 32,
-    min_slice_height: int = 420,
+    min_slice_height: int = 900,
     jpeg_quality: int = 85,
 ) -> list[tuple[Path, int, int]]:
     """Stitch ordered in-memory TOC pages vertically (splitting 2-column pages first) into whitespace-safe slices."""
@@ -398,7 +398,11 @@ def stitch_and_split_toc_pages(
         strip_spans.append((y_cursor, y_cursor + im.height, page_num))
         y_cursor += im.height + gap
 
-    n_slices = min(max(1, target_slices), max(1, total_h // max(1, min_slice_height)))
+    n_slices = min(
+        max(1, target_slices),
+        max(1, len(strips) * 2),
+        max(1, total_h // max(1, min_slice_height)),
+    )
     if n_slices <= 1:
         out_path = out_dir / "slice_001.jpg"
         canvas.save(out_path, format="JPEG", quality=jpeg_quality, optimize=True)
@@ -554,7 +558,25 @@ def pre_normalize_entries(
             else:
                 merged.append(cur)
         for item in merged:
-            raw_items.append((group_idx, item))
+            if (
+                raw_items
+                and _BARE_CHAPTER_BADGE_RE.match(raw_items[-1][1].title)
+                and item.page is not None
+                and (raw_items[-1][1].page is None or raw_items[-1][1].page == item.page)
+                and not _NEW_ENTRY_PREFIX_RE.match(item.title)
+            ):
+                prev_g, prev = raw_items[-1]
+                raw_items[-1] = (
+                    prev_g,
+                    TocEntry(
+                        level=prev.level,
+                        title=f"{prev.title} {item.title}",
+                        page=item.page,
+                        toc_phys=prev.toc_phys,
+                    ),
+                )
+            else:
+                raw_items.append((group_idx, item))
 
     normalized: list[TocEntry] = []
     last_group = -1

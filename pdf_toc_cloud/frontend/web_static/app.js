@@ -324,6 +324,10 @@
       const more = unresolved.length > 3 ? ` 等共 ${unresolved.length} 条` : "";
       alertLines.push(`⚠ 未映射目录（已跳过 ${unresolved.length} 条）：${preview}${more}`);
     }
+    const failedPages = detail.failed_pages || [];
+    if (failedPages.length) {
+      alertLines.push(`⚠ 目录识别失败物理页（可能漏条目）：${failedPages.join(", ")}`);
+    }
     if (alertLines.length) {
       alertLines.forEach((line) => {
         const div = document.createElement("div");

@@ -640,6 +640,7 @@ class WebAppController:
             "spans": spans,
             "missing_gaps": missing_gaps,
             "unresolved": unresolved,
+            "failed_pages": (toc_res or {}).get("failed_pages") or [],
         }
 
     # ------------------------------------------------------------------

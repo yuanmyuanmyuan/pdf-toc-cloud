@@ -39,7 +39,17 @@ def decide_route_from_probe(
     if offset <= 0 or offset > max_front:
         return "complex", f"前置偏移异常(offset={offset}, 上限={max_front})，转复杂线", None
 
-    late_toc = sorted(m for m in toc_marks if m > offset)
+    trailing_cut = int(total_pages * 0.95)
+    late_toc = sorted(
+        m
+        for m in toc_marks
+        if m > offset
+        and not (
+            m >= trailing_cut
+            and isinstance(obs.get(m), int)
+            and (m - obs[m]) == offset
+        )
+    )
     if late_toc:
         return "complex", f"检测到正文后目录标记({late_toc})，转复杂线", None
 

@@ -10,6 +10,7 @@ import unicodedata
 
 from ..core.models import TocEntry, resolve_missing_pages_with_phys
 from .llm_client import parse_json_object
+from .toc_apply import parse_page_token
 
 
 PROMPT = """按自然阅读顺序提取本页中的书籍目录条目（含页面顶部无“目录/Contents”标题的目录续页；多栏先读完一栏再读下一栏，合并同一标题的跨行断句）。
@@ -64,6 +65,20 @@ class Row:
     physical: int
 
 
+def _coerce_printed_page(val: object) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val >= 1 else None
+    if isinstance(val, float) and val.is_integer():
+        n = int(val)
+        return n if n >= 1 else None
+    if isinstance(val, str):
+        parsed = parse_page_token(val)
+        return parsed if parsed is not None and parsed >= 1 else None
+    return None
+
+
 def parse_page(raw: str, physical: int) -> list[Row]:
     if raw is None or str(raw).strip().lower() in ("", "null", "[]"):
         return []
@@ -75,19 +90,25 @@ def parse_page(raw: str, physical: int) -> list[Row]:
         return []
     if not isinstance(items, list):
         raise ValueError("目录缺少 items 数组")
-    rows = []
+    rows: list[Row] = []
+    malformed = 0
     for item in items:
         if item is None or item == []:
             continue
         if not isinstance(item, list) or len(item) != 4:
-            raise ValueError("整页目录条目必须有四个字段")
+            malformed += 1
+            continue
         level, pattern, title, page = item
+        if isinstance(level, str) and level.strip().isdigit():
+            level = int(level.strip())
         if type(level) is not int or level < 1 or not isinstance(title, str) or not title.strip():
-            raise ValueError("无效的层级或标题")
-        if page is not None and (type(page) is not int or page < 1):
-            raise ValueError("印刷页码必须为正整数或 null")
-        pattern = normalize_pattern(pattern)
-        rows.append(Row(level, pattern, title.strip(), page, physical))
+            malformed += 1
+            continue
+        printed = _coerce_printed_page(page)
+        norm_pattern = normalize_pattern(pattern) if isinstance(pattern, str) else None
+        rows.append(Row(level, norm_pattern, title.strip(), printed, physical))
+    if not rows and malformed > 0:
+        raise ValueError("整页目录条目格式无效")
     return rows
 
 

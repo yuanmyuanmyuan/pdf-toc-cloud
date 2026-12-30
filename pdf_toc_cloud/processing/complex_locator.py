@@ -32,8 +32,8 @@ READ_PROMPT = (
 )
 
 TOC_SAMPLE_PROMPT = (
-    "从左到右、从上到下逐格判断每页是否为正经的书籍【章节详细目录】：仅当该页按章节顺序排列、目标页码整体递增（若有简目与详目，选详目）时填 true；"
-    "封面、扉页、版权页、前言/序言、正文、习题、插图/表格目录、符号表、参考文献、按字母/拼音/笔画排序的术语或人名索引、单条带多个页码的索引等非正经目录页一律填 false。\n"
+    "从左到右、从上到下逐格判断每页是否属于书籍【章节详细目录】（包含目录首页、无“目录”标题的目录续页，以及仅剩数行或以附录/符号表/参考文献/索引条目收尾的目录末页；若同时存在简目与详目，选详目）。\n"
+    "若该页为封面、扉页、版权页、空白页、大段连续叙述的序言或正文、插图/表格目录，或按字母/拼音排序且单条带多个页码的书末索引页，则填 false。\n"
     '严格返回 JSON：{"toc": [true/false, ...]}，数组长度必须等于本图格数。'
 )
 
@@ -256,6 +256,14 @@ def _refinement_pages(obs: dict[int, int | None], total: int, max_step: int | No
     pending = {1, total} - obs.keys()
     points = sorted(obs)
     non_linear_gaps: list[tuple[int, int]] = []
+    bridged_brackets: list[tuple[int, int]] = []
+    if max_step is None:
+        int_points = [(p, obs[p]) for p in points if isinstance(obs[p], int)]
+        bridged_brackets = [
+            (ia, ib)
+            for (ia, ix), (ib, iy) in zip(int_points, int_points[1:])
+            if ib - ia == iy - ix
+        ]
 
     for a, b in zip(points, points[1:]):
         width = b - a
@@ -264,6 +272,8 @@ def _refinement_pages(obs: dict[int, int | None], total: int, max_step: int | No
         x, y = obs[a], obs[b]
         linear = isinstance(x, int) and isinstance(y, int) and y - x == width
         if linear and (max_step is None or width <= max_step):
+            continue
+        if max_step is None and any(ia <= a and b <= ib for ia, ib in bridged_brackets):
             continue
         non_linear_gaps.append((a, b))
         if x is None and y is None and width <= (min(8, max_step) if max_step is not None else 8):
